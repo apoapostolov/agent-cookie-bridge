@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/mark.png" width="96" alt="Agent Cookie Bridge mark: a cookie and a terminal prompt joined by a bridge over a keyhole">
+<img src="assets/icon-128.png" width="96" alt="Agent Cookie Bridge mark: a robot above a bitten cookie">
 
 <h1>Agent Cookie Bridge</h1>
 
