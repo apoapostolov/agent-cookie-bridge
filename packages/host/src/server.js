@@ -101,6 +101,42 @@ function createServer(options) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/v1/discover') {
+      const force = url.searchParams.get('force') === 'true';
+      const interactive = url.searchParams.get('interactive') === 'true';
+      const unattendedCaller = Array.isArray(config.unattendedCallers) && config.unattendedCallers.includes(caller);
+      if (force && unattendedCaller) {
+        audit.appendAudit(auditFile, { action: 'discover', outcome: 'refused', caller, domain: '', cookieName: '', force: true });
+        json(res, 403, {
+          ok: false,
+          error: { code: 'FORCE_REQUIRES_INTERACTIVE', message: 'Protected domains are excluded from unattended pulls. Force is interactive only.' }
+        });
+        return;
+      }
+      const allowedForce = force && interactive;
+      if (allowedForce) {
+        audit.appendAudit(auditFile, { action: 'discover', outcome: 'forced', caller, domain: '', cookieName: '', force: true });
+      }
+      const response = await send({
+        type: core.MESSAGE.DISCOVER,
+        force: force,
+        interactive: interactive && !unattendedCaller
+      });
+      if (!response || response.ok !== true) {
+        json(res, 403, response || { ok: false, error: { code: 'NO_RESPONSE', message: 'No browser answered the discovery request.' } });
+        return;
+      }
+      if (!response.data || !Array.isArray(response.data.domains)) {
+        json(res, 403, { ok: false, error: { code: 'INVALID_RESPONSE', message: 'Browser discovery response had no domain list.' } });
+        return;
+      }
+      json(res, 200, {
+        ok: true,
+        data: core.sanitizeDiscovery(response.data, { includeProtectedNames: allowedForce })
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/v1/export') {
       const payload = await readBody(req);
       const force = payload.force === true;

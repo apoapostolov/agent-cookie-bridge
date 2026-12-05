@@ -1,6 +1,12 @@
 # Agent Cookie Bridge for Pi
 
-Two Pi tools are backed by the local Agent Cookie Bridge host. `acb_export` reads one named cookie for one allowlisted domain. `acb_fetch` sends one request through the signed-in browser. Both tools call `http://127.0.0.1:<port>` with the bearer token and `X-Caller` name read from `~/.agent-cookie-bridge/config.json`.
+Three Pi tools are backed by the local Agent Cookie Bridge host. `acb_discover` lists allowlisted domains with cookie state and no values. `acb_export` reads one named cookie for one allowlisted domain. `acb_fetch` sends one request through the signed-in browser. All tools call `http://127.0.0.1:<port>` with the bearer token and `X-Caller` name read from `~/.agent-cookie-bridge/config.json`.
+
+## Tools
+
+- `acb_discover(force?)`: one entry per allowlisted domain with presence, count, distinct names and session or expiry state. No cookie values are returned, and an empty allowlist returns an empty list. Protected domains omit names unless `force` is used by an explicit interactive caller; forced discovery writes an audit entry.
+- `acb_export(domain, name, force?)`: one named cookie. Protected domains return a warning with no value. Force is interactive only.
+- `acb_fetch(url, method?, headers?, body?)`: one browser-mediated request. The browser applies its own `Set-Cookie` responses.
 
 ## Install
 
@@ -29,6 +35,7 @@ The tools also accept `ACB_HOME` for a different config directory and `ACB_CALLE
 
 - Cookies are credentials. A returned value is only a tool result for the caller. This file never logs or stores it.
 - `acb_export` sends one domain and one cookie name. Protected domains return a warning with no value. Force is interactive only, writes an audit entry, and is refused for cron and unattended callers.
+- `acb_discover` returns names and state without cookie values. Protected domains keep their names hidden by default. Force needs an interactive caller and writes an audit entry without a value.
 - `acb_fetch` leaves cookies in the browser. The browser applies its own `Set-Cookie` responses. The fetch allowlist is checked on the URL you pass, while the browser follows redirects, so redirect targets are not rechecked. Send dependent state-changing fetches one at a time and check their effects before retrying a timeout.
 - `expirationDate` is the local deletion time. No refresh is scheduled from it.
-- There is no bulk dump and no all-cookies call.
+- There is no bulk dump of cookie values. Discovery lists names and state for allowlisted domains only.

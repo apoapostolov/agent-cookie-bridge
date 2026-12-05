@@ -2,6 +2,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const core = require('@agent-cookie-bridge/core');
 
+test('the shared protocol carries an on-demand discovery message', () => {
+  assert.equal(core.MESSAGE.DISCOVER, 'DISCOVER');
+  const frame = Buffer.from(core.encodeMessage({ type: core.MESSAGE.DISCOVER, requestId: 'd1' }));
+  const received = [];
+  core.createFrameDecoder((message) => received.push(message)).push(frame);
+  assert.deepEqual(received, [{ type: 'DISCOVER', requestId: 'd1' }]);
+});
+
 test('native messaging frames survive chunked input', () => {
   const received = [];
   const decoder = core.createFrameDecoder((message) => received.push(message));

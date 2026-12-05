@@ -1,7 +1,8 @@
 /**
  * Pi tools for Agent Cookie Bridge.
  *
- * Two operations only: one named cookie export and one browser-mediated fetch.
+ * Three operations: domain discovery, one named cookie export and one
+ * browser-mediated fetch. Discovery reports names and state with no values.
  * Config, token, port and caller come from ~/.agent-cookie-bridge/config.json.
  * The browser cookie jar is never opened here and no cookie value is logged or
  * stored by this file. Host responses are returned to the caller as tool results.
@@ -95,21 +96,22 @@ async function callHost(
   config: BridgeConfig,
   caller: Caller,
   path: string,
-  payload: Record<string, unknown>,
-  signal?: AbortSignal
+  payload: Record<string, unknown> | undefined,
+  signal?: AbortSignal,
+  method = "POST"
 ): Promise<unknown> {
   const timeout = AbortSignal.timeout(CLIENT_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response: Response;
   try {
     response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
-      method: "POST",
+      method,
       headers: {
-        "Content-Type": "application/json",
+        ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
         Authorization: `Bearer ${config.token}`,
         "X-Caller": caller.name
       },
-      body: JSON.stringify(payload),
+      body: payload === undefined ? undefined : JSON.stringify(payload),
       signal: combined
     });
   } catch (error) {
@@ -143,7 +145,7 @@ export default function (pi: ExtensionAPI): void {
     name: "acb_export",
     label: "Agent Cookie Bridge export",
     description:
-      "Read one named cookie for one allowlisted domain through the local Agent Cookie Bridge host. Cookies are credentials: treat a returned value as a secret and never write it to a file or log. Protected domains are refused with a warning and no value; use acb_fetch for those sessions. There is no bulk dump and no all-cookies call. Force is interactive only and writes an audit entry. It needs an explicit caller set with ACB_CALLER that is not an unattended caller; cron and unattended callers must never force.",
+      "Read one named cookie for one allowlisted domain through the local Agent Cookie Bridge host. Cookies are credentials: treat a returned value as a secret and never write it to a file or log. Protected domains are refused with a warning and no value; use acb_fetch for those sessions. Cookie values are never listed in bulk; use acb_discover for names and state only. Force is interactive only and writes an audit entry. It needs an explicit caller set with ACB_CALLER that is not an unattended caller; cron and unattended callers must never force.",
     promptSnippet:
       "Use acb_export for one named cookie on an allowlisted domain. Cookies are credentials, protected domains are refused, and no bulk dump exists.",
     parameters: Type.Object({
@@ -197,10 +199,46 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "acb_discover",
+    label: "Agent Cookie Bridge discovery",
+    description:
+      "List allowlisted domains with whether cookies exist, cookie count, distinct cookie names, and session or expiry state through the local Agent Cookie Bridge host. No cookie values are returned, and an empty allowlist returns an empty list. Protected domains are reported as protected with no cookie names or values unless force is used by an explicit interactive caller. Forced discovery writes an audit entry. Cron and unattended callers must never force.",
+    promptSnippet:
+      "Use acb_discover to find which allowlisted domains have cookies and their names or expiry state. It returns no values and redacts protected domains by default.",
+    parameters: Type.Object({
+      force: Type.Optional(
+        Type.Boolean({
+          description:
+            "Interactive override for protected domain names. Writes an audit entry. Needs an explicit interactive ACB_CALLER and is refused for cron and unattended callers. Leave unset by default."
+        })
+      )
+    }),
+    async execute(_id, params, signal) {
+      try {
+        const config = loadConfig();
+        const caller = resolveCaller(config);
+        if (params.force === true && !caller.interactive) {
+          return textResult({
+            ok: false,
+            error: {
+              code: "UNATTENDED_FORCE_REFUSED",
+              message: "Force is interactive only. Set ACB_CALLER to an interactive caller. Cron and unattended callers must never force."
+            }
+          });
+        }
+        const path = params.force === true ? "/v1/discover?force=true&interactive=true" : "/v1/discover";
+        return textResult(await callHost(config, caller, path, undefined, signal, "GET"));
+      } catch (error) {
+        return textResult({ ok: false, error: { code: "CONFIG_ERROR", message: String((error as Error).message || error) } });
+      }
+    }
+  });
+
+  pi.registerTool({
     name: "acb_fetch",
     label: "Agent Cookie Bridge fetch",
     description:
-      "Perform one browser-mediated fetch through the local Agent Cookie Bridge host. The signed-in browser sends the request with its own cookies and applies any Set-Cookie response in the profile; the agent receives status, headers and body. Cookies are credentials: no cookie value is read by this tool or written to a file or log. Protected sessions are handled by the browser over HTTPS. There is no bulk dump and no all-cookies call. Redirects are followed by the browser, so the allowlist is checked on the URL you pass and not on redirect targets. Send dependent state-changing fetches one at a time and check their effects before retrying.",
+      "Perform one browser-mediated fetch through the local Agent Cookie Bridge host. The signed-in browser sends the request with its own cookies and applies any Set-Cookie response in the profile; the agent receives status, headers and body. Cookies are credentials: no cookie value is read by this tool or written to a file or log. Protected sessions are handled by the browser over HTTPS. There is no bulk dump and no all-cookies call. Redirects are followed by the browser, so the allowlist is checked on the URL you pass and not on redirect targets. Cookie values are never listed in bulk; acb_discover handles names and state. Send dependent state-changing fetches one at a time and check their effects before retrying.",
     promptSnippet:
       "Use acb_fetch for protected sessions. The browser sends the request with its own cookies, and no cookie value leaves the browser.",
     parameters: Type.Object({

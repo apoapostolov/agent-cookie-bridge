@@ -35,6 +35,66 @@
     });
   }
 
+  function readAllCookies(domain) {
+    const getAll = browserApi.cookies && browserApi.cookies.getAll;
+    if (!getAll) return Promise.resolve([]);
+    return Promise.all([
+      Promise.resolve(getAll({ url: 'https://' + domain + '/' })),
+      Promise.resolve(getAll({ url: 'http://' + domain + '/' }))
+    ]).then((lists) => {
+      const seen = new Set();
+      const cookies = [];
+      lists.forEach((list) => {
+        (Array.isArray(list) ? list : []).forEach((cookie) => {
+          if (!cookie) return;
+          const key = String(cookie.name) + '|' + String(cookie.domain) + '|' + String(cookie.path);
+          if (seen.has(key)) return;
+          seen.add(key);
+          cookies.push(cookie);
+        });
+      });
+      return cookies;
+    });
+  }
+
+  function handleDiscover(message) {
+    const domains = config.allowlist
+      .map((entry) => core.normalizeDomain(entry))
+      .filter((entry, index, list) => entry && list.indexOf(entry) === index);
+    const force = message.force === true;
+    const interactive = message.interactive === true;
+
+    if (!domains.length) {
+      respond(message.requestId, { ok: true, data: { domains: [] } });
+      return Promise.resolve();
+    }
+
+    return Promise.all(domains.map((domain) => {
+      const decision = core.evaluateDiscovery({
+        domain: domain,
+        allowlist: config.allowlist,
+        protectedDomains: config.protectedDomains,
+        force: force,
+        interactive: interactive
+      });
+      if (decision.decision === 'deny') {
+        return Promise.resolve({ domain: domain, error: { code: decision.reason, message: 'Domain refused by the allowlist policy.' } });
+      }
+      return readAllCookies(domain).then((cookies) => {
+        const entry = core.shapeDiscovery(domain, cookies, {
+          protectedDomain: decision.protectedDomain === true,
+          includeNames: decision.decision === 'allow'
+        });
+        if (decision.warning) entry.warning = decision.warning;
+        return entry;
+      });
+    })).then((entries) => {
+      respond(message.requestId, { ok: true, data: { domains: entries } });
+    }, (error) => {
+      deny(message.requestId, 'COOKIE_READ_FAILED', String(error && error.message ? error.message : error));
+    });
+  }
+
   function handleExport(message) {
     const decision = core.evaluateExport({
       domain: message.domain,
@@ -143,6 +203,7 @@
       respond(requestId, { ok: true, data: { status: 'configured' } });
       return Promise.resolve();
     }
+    if (message.type === core.MESSAGE.DISCOVER) return handleDiscover(message);
     if (message.type === core.MESSAGE.EXPORT_COOKIE) return handleExport(message);
     if (message.type === core.MESSAGE.FETCH) return handleFetch(message);
     deny(requestId, 'UNKNOWN_MESSAGE_TYPE', 'Unsupported native messaging request.');
