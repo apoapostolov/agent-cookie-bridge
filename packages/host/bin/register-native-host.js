@@ -46,20 +46,30 @@ function main() {
   }
 
   if (flags['write-manifest'] === true) {
-    registration.ensureLauncherInstalled(hostPath);
-    const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
-    console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
+    const lock = registration.acquireInstallLock(installDir);
+    try {
+      registration.ensureLauncherInstalled(hostPath);
+      const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
+      console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
+    } finally {
+      registration.releaseInstallLock(lock);
+    }
     return;
   }
 
   if (browser === 'firefox') {
     if (!flags['profile-dir']) throw new Error('Firefox registration needs --profile-dir');
-    registration.ensureLauncherInstalled(hostPath);
-    const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
-    fs.mkdirSync(targetDir, { recursive: true });
-    const profileManifest = path.join(targetDir, manifest.name + '.json');
-    fs.writeFileSync(profileManifest, JSON.stringify(manifest, null, 2) + '\n');
-    console.log(JSON.stringify({ ok: true, data: { manifestPath: profileManifest, installManifestPath: manifestPath } }, null, 2));
+    const lock = registration.acquireInstallLock(installDir);
+    try {
+      registration.ensureLauncherInstalled(hostPath);
+      const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
+      fs.mkdirSync(targetDir, { recursive: true });
+      const profileManifest = path.join(targetDir, manifest.name + '.json');
+      fs.writeFileSync(profileManifest, JSON.stringify(manifest, null, 2) + '\n');
+      console.log(JSON.stringify({ ok: true, data: { manifestPath: profileManifest, installManifestPath: manifestPath } }, null, 2));
+    } finally {
+      registration.releaseInstallLock(lock);
+    }
     return;
   }
 

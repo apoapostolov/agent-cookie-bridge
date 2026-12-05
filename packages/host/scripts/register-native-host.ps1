@@ -50,6 +50,7 @@ $launcherHash = (Get-LauncherHash -Path $launcherTemplate)
 $launcherName = 'native-host-v1-' + $launcherHash + '.exe'
 $exePath = Join-Path $installDir $launcherName
 $sidecarPath = Join-Path $installDir 'native-host-launch.cfg'
+$lockPath = Join-Path $installDir '.registration.lock'
 $chromeManifestPath = Join-Path $installDir 'native-host-chrome.json'
 $firefoxManifestPath = Join-Path $installDir 'native-host-firefox.json'
 $chromeKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\' + $name
@@ -137,6 +138,31 @@ function Publish-Launcher {
   }
 }
 
+function Acquire-InstallLock {
+  param(
+    [string]$Path,
+    [int]$TimeoutMs = 10000
+  )
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    try {
+      return [System.IO.FileStream]::new($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch [System.IO.IOException] {
+      Start-Sleep -Milliseconds 50
+    }
+  }
+  throw 'another native host registration is still writing the install directory'
+}
+
+function Release-InstallLock {
+  param(
+    [System.IO.FileStream]$Stream,
+    [string]$Path
+  )
+  if ($Stream) { $Stream.Dispose() }
+  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+}
+
 if ($DryRun) {
   $nodePath = Get-NodePath
   $hostScript = Get-HostScriptPath
@@ -155,7 +181,9 @@ if ($DryRun) {
   exit 0
 }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Global\AgentCookieBridge-NativeHost-Registration')
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutexName = 'Global\AgentCookieBridge-NativeHost-Registration-' + $userSid
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
 $acquired = $false
 try {
   try {
@@ -169,9 +197,13 @@ try {
   $nodePath = Get-NodePath
   $hostScript = Get-HostScriptPath
   $configText = 'node=' + $nodePath + [Environment]::NewLine + 'hostScript=' + $hostScript + [Environment]::NewLine
+  $hadSidecar = Test-Path -LiteralPath $sidecarPath
   $stagedConfig = $null
+  $configCommitted = $false
+  $installLock = $null
   try {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    $installLock = Acquire-InstallLock -Path $lockPath
     if (Test-Path -LiteralPath $exePath) {
       $installedHash = Get-LauncherHash -Path $exePath
       if ($installedHash -ne $launcherHash) { throw ('installed launcher hash mismatch: ' + $exePath) }
@@ -180,6 +212,10 @@ try {
     }
 
     $stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText
+    if (-not $hadSidecar) {
+      Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+      $configCommitted = $true
+    }
     Write-FileAtomic -Path $manifestPath -Text $manifestText
 
     if ($Browser -eq 'chrome') {
@@ -196,9 +232,13 @@ try {
       Write-Output ('registered Firefox native host: ' + (Join-Path $targetDir ($name + '.json')))
     }
 
-    Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+    if (-not $configCommitted) {
+      Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+      $configCommitted = $true
+    }
     Write-Output ('registered launcher config: ' + $sidecarPath)
   } finally {
+    Release-InstallLock -Stream $installLock -Path $lockPath
     Remove-StagedFile -Path $stagedConfig
   }
 } finally {

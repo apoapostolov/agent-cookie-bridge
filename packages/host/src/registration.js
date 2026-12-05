@@ -68,6 +68,12 @@ function readLauncherConfig(configPath) {
   return values;
 }
 
+function validateConfiguredPath(value, label, configPath) {
+  if (!path.isAbsolute(value) || !fs.existsSync(value)) {
+    throw installationError(label + ' must be an absolute existing path: ' + value + ' in ' + configPath);
+  }
+}
+
 function ensureLauncherInstalled(hostPath) {
   if (!path.isAbsolute(hostPath)) throw installationError('Launcher path must be absolute: ' + hostPath);
   if (!fs.existsSync(hostPath)) throw installationError('Launcher is not published: ' + hostPath);
@@ -78,10 +84,35 @@ function ensureLauncherInstalled(hostPath) {
   const configPath = launcherConfigPath(path.dirname(hostPath));
   if (!fs.existsSync(configPath)) throw installationError('Launcher config is not published: ' + configPath);
   const config = readLauncherConfig(configPath);
-  if (!config.node || !config.hostScript) {
-    throw installationError('Launcher config must define node and hostScript: ' + configPath);
-  }
+  validateConfiguredPath(config.node, 'node', configPath);
+  validateConfiguredPath(config.hostScript, 'hostScript', configPath);
   return { hostPath: hostPath, configPath: configPath, config: config };
+}
+
+function acquireInstallLock(installDir, timeoutMs = 10000) {
+  fs.mkdirSync(installDir, { recursive: true });
+  const lockPath = path.join(installDir, '.registration.lock');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      return { fd: fs.openSync(lockPath, 'wx'), path: lockPath };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  const error = new Error('another native host registration is still writing the install directory');
+  error.code = 'REGISTRATION_LOCKED';
+  throw error;
+}
+
+function releaseInstallLock(lock) {
+  if (!lock) return;
+  try {
+    fs.closeSync(lock.fd);
+  } finally {
+    fs.rmSync(lock.path, { force: true });
+  }
 }
 
 function registryKey(browser) {
@@ -97,5 +128,7 @@ module.exports = {
   registryKey,
   launcherPath,
   launcherConfigPath,
-  ensureLauncherInstalled
+  ensureLauncherInstalled,
+  acquireInstallLock,
+  releaseInstallLock
 };

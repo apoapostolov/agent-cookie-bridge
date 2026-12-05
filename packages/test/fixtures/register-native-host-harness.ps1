@@ -31,6 +31,8 @@ function New-Item {
     [object[]]$Remaining
   )
   if ($Path -like 'HKCU:*') {
+    $sidecar = Join-Path $env:LOCALAPPDATA 'AgentCookieBridge\native-host-launch.cfg'
+    Add-Trace ('sidecar-present-at-registry=' + (Test-Path -LiteralPath $sidecar))
     Add-Trace ('registry-new:' + $Path)
     return [pscustomobject]@{ Path = $Path }
   }
@@ -61,6 +63,8 @@ try {
 } catch {
   $status = 1
   $errorMessage = $_.Exception.Message
+  Add-Trace ('error-stack:' + $_.ScriptStackTrace)
+  Add-Trace ('error-position:' + $_.InvocationInfo.PositionMessage)
 }
 
 Add-Trace ('exit:' + $status)
