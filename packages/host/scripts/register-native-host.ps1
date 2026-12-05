@@ -50,7 +50,6 @@ $launcherHash = (Get-LauncherHash -Path $launcherTemplate)
 $launcherName = 'native-host-v1-' + $launcherHash + '.exe'
 $exePath = Join-Path $installDir $launcherName
 $sidecarPath = Join-Path $installDir 'native-host-launch.cfg'
-$lockPath = Join-Path $installDir '.registration.lock'
 $chromeManifestPath = Join-Path $installDir 'native-host-chrome.json'
 $firefoxManifestPath = Join-Path $installDir 'native-host-firefox.json'
 $chromeKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\' + $name
@@ -138,197 +137,6 @@ function Publish-Launcher {
   }
 }
 
-function Get-ProcessStartMs {
-  param(
-    [int]$ProcessId
-  )
-  try {
-    $process = Get-Process -Id $ProcessId -ErrorAction Stop
-    return [DateTimeOffset]::new($process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
-  } catch {
-    return $null
-  }
-}
-
-function ConvertFrom-LockText {
-  param(
-    [string]$Text
-  )
-  $values = @{}
-  foreach ($line in $Text -split "`r?`n") {
-    $separator = $line.IndexOf('=')
-    if ($separator -gt 0) { $values[$line.Substring(0, $separator)] = $line.Substring($separator + 1) }
-  }
-  [int]$lockPid = 0
-  [long]$started = 0
-  if (-not $values.ContainsKey('pid') -or -not $values.ContainsKey('started') -or -not $values.ContainsKey('owner')) { return $null }
-  if (-not [int]::TryParse($values['pid'], [ref]$lockPid)) { return $null }
-  if (-not [long]::TryParse($values['started'], [ref]$started)) { return $null }
-  return [pscustomobject]@{ Pid = $lockPid; Started = $started; Owner = $values['owner'] }
-}
-
-function Get-LockText {
-  param(
-    [string]$Path
-  )
-  if (-not (Test-Path -LiteralPath $Path)) { return $null }
-  try {
-    return [System.IO.File]::ReadAllText($Path)
-  } catch {
-    return $null
-  }
-}
-
-function Get-LockInfo {
-  param(
-    [string]$Path
-  )
-  $text = Get-LockText -Path $Path
-  if ($null -eq $text) { return $null }
-  return ConvertFrom-LockText -Text $text
-}
-
-function Get-LockInfoFromStream {
-  param(
-    [System.IO.FileStream]$Stream
-  )
-  [int]$length = $Stream.Length
-  $bytes = New-Object byte[] $length
-  $Stream.Position = 0
-  $read = $Stream.Read($bytes, 0, $length)
-  return ConvertFrom-LockText -Text ([System.Text.Encoding]::UTF8.GetString($bytes, 0, $read))
-}
-
-function Test-ProcessExists {
-  param(
-    [int]$ProcessId
-  )
-  try {
-    Get-Process -Id $ProcessId -ErrorAction Stop | Out-Null
-    return $true
-  } catch {
-    return $false
-  }
-}
-
-function LockOwnerIsLive {
-  param(
-    [object]$Info
-  )
-  if ($null -eq $Info) { return $true }
-  if (-not (Test-ProcessExists -ProcessId $Info.Pid)) { return $false }
-  $actual = Get-ProcessStartMs -ProcessId $Info.Pid
-  if ($null -eq $actual) { return $true }
-  return $actual -eq $Info.Started
-}
-
-function New-LockMetadata {
-  param(
-    [string]$TempPath
-  )
-  $owner = [Guid]::NewGuid().ToString('N')
-  $started = Get-ProcessStartMs -ProcessId $PID
-  if ($null -eq $started) { throw 'cannot determine the registration process start time' }
-  $text = 'pid=' + $PID + [Environment]::NewLine + 'started=' + $started + [Environment]::NewLine + 'owner=' + $owner + [Environment]::NewLine
-  [System.IO.File]::WriteAllText($TempPath, $text, (New-Object System.Text.UTF8Encoding($false)))
-  return [pscustomobject]@{ Owner = $owner; Text = $text }
-}
-
-function Publish-CreateOnly {
-  param(
-    [string]$TempPath,
-    [string]$Destination
-  )
-  try {
-    [System.IO.File]::Move($TempPath, $Destination)
-    return $true
-  } catch [System.IO.IOException] {
-    if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
-    return $false
-  } catch {
-    if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
-    throw
-  }
-}
-
-function Move-ToTrash {
-  param(
-    [string]$Path
-  )
-  if (-not (Test-Path -LiteralPath $Path)) { return $false }
-  $trash = $Path + '.trash-' + [Guid]::NewGuid().ToString('N')
-  try {
-    [System.IO.File]::Move($Path, $trash)
-    Remove-Item -LiteralPath $trash -Force
-    return $true
-  } catch {
-    return $false
-  }
-}
-
-function Remove-OwnedLock {
-  param(
-    [string]$Path,
-    [string]$Owner
-  )
-  $info = Get-LockInfo -Path $Path
-  if ($info -and $info.Owner -eq $Owner) { return Move-ToTrash -Path $Path }
-  return $false
-}
-
-function Remove-StaleLock {
-  param(
-    [string]$Path
-  )
-  $observed = Get-LockText -Path $Path
-  if ($null -eq $observed) { return $false }
-  $info = ConvertFrom-LockText -Text $observed
-  if ($null -ne $info -and (LockOwnerIsLive -Info $info)) { return $false }
-  if ((Get-LockText -Path $Path) -cne $observed) { return $false }
-  return Move-ToTrash -Path $Path
-}
-
-function Acquire-InstallLock {
-  param(
-    [string]$Path,
-    [int]$TimeoutMs = 10000
-  )
-  $directory = Split-Path -Parent $Path
-  $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
-  while ([DateTime]::UtcNow -lt $deadline) {
-    $temp = Join-Path $directory ('.registration-meta-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    $metadata = New-LockMetadata -TempPath $temp
-    if (Publish-CreateOnly -TempPath $temp -Destination $Path) {
-      $stream = $null
-      try {
-        $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        $published = Get-LockInfoFromStream -Stream $stream
-        if ($published -and $published.Owner -eq $metadata.Owner) {
-          return [pscustomobject]@{ Stream = $stream; Owner = $metadata.Owner }
-        }
-      } catch [System.IO.IOException] {
-        if ($stream) { $stream.Dispose() }
-      }
-      if ($stream) { $stream.Dispose() }
-      Remove-OwnedLock -Path $Path -Owner $metadata.Owner | Out-Null
-    } else {
-      Remove-StaleLock -Path $Path | Out-Null
-    }
-    Start-Sleep -Milliseconds 50
-  }
-  throw 'another native host registration is still writing the install directory'
-}
-
-function Release-InstallLock {
-  param(
-    [object]$Lock,
-    [string]$Path
-  )
-  if (-not $Lock) { return }
-  if ($Lock.Stream) { $Lock.Stream.Dispose() }
-  Remove-OwnedLock -Path $Path -Owner $Lock.Owner | Out-Null
-}
-
 if ($DryRun) {
   $nodePath = Get-NodePath
   $hostScript = Get-HostScriptPath
@@ -366,10 +174,8 @@ try {
   $hadSidecar = Test-Path -LiteralPath $sidecarPath
   $stagedConfig = $null
   $configCommitted = $false
-  $installLock = $null
   try {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    $installLock = Acquire-InstallLock -Path $lockPath
     if (Test-Path -LiteralPath $exePath) {
       $installedHash = Get-LauncherHash -Path $exePath
       if ($installedHash -ne $launcherHash) { throw ('installed launcher hash mismatch: ' + $exePath) }
@@ -404,7 +210,6 @@ try {
     }
     Write-Output ('registered launcher config: ' + $sidecarPath)
   } finally {
-    Release-InstallLock -Lock $installLock -Path $lockPath
     Remove-StagedFile -Path $stagedConfig
   }
 } finally {

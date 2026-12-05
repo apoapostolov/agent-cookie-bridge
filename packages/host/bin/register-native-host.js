@@ -21,7 +21,7 @@ function parseArgs(argv) {
   return flags;
 }
 
-function main() {
+async function main() {
   const flags = parseArgs(process.argv);
   const browser = flags.browser;
   const installDir = flags['install-dir'] || path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
@@ -46,20 +46,20 @@ function main() {
   }
 
   if (flags['write-manifest'] === true) {
-    const lock = registration.acquireInstallLock(installDir);
+    const lock = await registration.acquireInstallLock(installDir);
     try {
       registration.ensureLauncherInstalled(hostPath);
       const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
       console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
     } finally {
-      registration.releaseInstallLock(lock);
+      await registration.releaseInstallLock(lock);
     }
     return;
   }
 
   if (browser === 'firefox') {
     if (!flags['profile-dir']) throw new Error('Firefox registration needs --profile-dir');
-    const lock = registration.acquireInstallLock(installDir);
+    const lock = await registration.acquireInstallLock(installDir);
     try {
       registration.ensureLauncherInstalled(hostPath);
       const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
@@ -68,7 +68,7 @@ function main() {
       fs.writeFileSync(profileManifest, JSON.stringify(manifest, null, 2) + '\n');
       console.log(JSON.stringify({ ok: true, data: { manifestPath: profileManifest, installManifestPath: manifestPath } }, null, 2));
     } finally {
-      registration.releaseInstallLock(lock);
+      await registration.releaseInstallLock(lock);
     }
     return;
   }
@@ -90,9 +90,7 @@ function main() {
   }, null, 2));
 }
 
-try {
-  main();
-} catch (error) {
+main().catch((error) => {
   console.error(JSON.stringify({
     ok: false,
     error: {
@@ -101,4 +99,4 @@ try {
     }
   }, null, 2));
   process.exitCode = 1;
-}
+});

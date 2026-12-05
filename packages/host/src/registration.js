@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
@@ -90,157 +90,78 @@ function ensureLauncherInstalled(hostPath) {
   return { hostPath: hostPath, configPath: configPath, config: config };
 }
 
-function processStartMs(pid) {
-  try {
-    if (process.platform === 'win32') {
-      const script = '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()';
-      const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      const value = Number(output.trim());
-      return Number.isFinite(value) ? value : null;
-    }
-    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
-    const ticksSinceBoot = Number(fields[19]);
-    const btime = Number(fs.readFileSync('/proc/stat', 'utf8').split('\n').find((line) => line.startsWith('btime ')).split(/\s+/)[1]);
-    const clockTicks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim());
-    if (![ticksSinceBoot, btime, clockTicks].every(Number.isFinite)) return null;
-    return Math.round((btime + ticksSinceBoot / clockTicks) * 1000);
-  } catch {
-    return null;
-  }
-}
-
-function processExists(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-function parseLockText(text) {
-  const values = {};
-  for (const line of text.split(/\r?\n/)) {
-    const separator = line.indexOf('=');
-    if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
-  }
-  const pid = Number(values.pid);
-  const started = Number(values.started);
-  if (!Number.isInteger(pid) || !Number.isInteger(started) || !values.owner) return null;
-  return { pid: pid, started: started, owner: values.owner };
-}
-
-function readLockText(lockPath) {
-  try {
-    return fs.readFileSync(lockPath, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-function readLockInfo(lockPath) {
-  const text = readLockText(lockPath);
-  return text === null ? null : parseLockText(text);
-}
-
-function lockOwnerIsLive(info) {
-  if (!info) return true;
-  if (!processExists(info.pid)) return false;
-  const started = processStartMs(info.pid);
-  if (started === null) return true;
-  return started === info.started;
-}
-
-function buildLockMetadata() {
-  const owner = crypto.randomBytes(16).toString('hex');
-  const started = processStartMs(process.pid);
-  if (started === null) {
-    const error = new Error('cannot determine the registration process start time');
-    error.code = 'REGISTRATION_LOCK_UNKNOWN';
-    throw error;
-  }
-  return { owner: owner, started: started, text: 'pid=' + process.pid + '\nstarted=' + started + '\nowner=' + owner + '\n' };
-}
-
-function publishCreateOnly(tempPath, destination) {
-  try {
-    fs.linkSync(tempPath, destination);
-    fs.unlinkSync(tempPath);
-    return true;
-  } catch (error) {
-    if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    if (error.code === 'EEXIST') return false;
-    throw error;
-  }
-}
-
-function publishMetadata(installDir, destination, metadata) {
-  const tempPath = path.join(installDir, '.registration-meta-' + crypto.randomBytes(8).toString('hex') + '.tmp');
-  fs.writeFileSync(tempPath, metadata.text);
-  return publishCreateOnly(tempPath, destination) ? metadata : null;
-}
-
-function moveToTrash(filePath) {
-  if (!fs.existsSync(filePath)) return false;
-  const trashPath = filePath + '.trash-' + crypto.randomBytes(8).toString('hex');
-  try {
-    fs.renameSync(filePath, trashPath);
-    fs.rmSync(trashPath, { force: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function removeStaleLock(lockPath) {
-  const observedText = readLockText(lockPath);
-  if (observedText === null) return false;
-  const info = parseLockText(observedText);
-  if (info !== null && lockOwnerIsLive(info)) return false;
-  if (readLockText(lockPath) !== observedText) return false;
-  return moveToTrash(lockPath);
-}
-
-function acquireInstallLock(installDir, timeoutMs = 10000) {
-  fs.mkdirSync(installDir, { recursive: true });
-  const lockPath = path.join(installDir, '.registration.lock');
-  const metadata = buildLockMetadata();
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const published = publishMetadata(installDir, lockPath, metadata);
-    if (published) {
-      const fd = fs.openSync(lockPath, 'r+');
-      const bytes = Buffer.alloc(fs.fstatSync(fd).size);
-      fs.readSync(fd, bytes, 0, bytes.length, 0);
-      const publishedInfo = parseLockText(bytes.toString('utf8'));
-      if (publishedInfo && publishedInfo.owner === metadata.owner) {
-        return { fd: fd, path: lockPath, owner: metadata.owner };
-      }
-      fs.closeSync(fd);
-      removeOwnedLock(lockPath, metadata.owner);
-    } else {
-      removeStaleLock(lockPath);
-    }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  }
+function lockTimeoutError() {
   const error = new Error('another native host registration is still writing the install directory');
   error.code = 'REGISTRATION_LOCKED';
-  throw error;
+  return error;
 }
 
-function removeOwnedLock(lockPath, owner) {
-  const info = readLockInfo(lockPath);
-  if (info && info.owner === owner) moveToTrash(lockPath);
+function waitForHolderReady(child, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(lockTimeoutError());
+    }, timeoutMs + 250);
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString();
+      if (buffer.split(/\r?\n/).includes('READY')) finish();
+    });
+    child.once('error', finish);
+    child.once('exit', () => finish(lockTimeoutError()));
+  });
 }
 
-function releaseInstallLock(lock) {
-  if (!lock) return;
-  try {
-    fs.closeSync(lock.fd);
-  } finally {
-    removeOwnedLock(lock.path, lock.owner);
+async function acquireInstallLock(installDir, timeoutMs = 10000) {
+  const windows = process.platform === 'win32';
+  let child;
+  if (windows) {
+    child = spawn('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      path.join(__dirname, '..', 'scripts', 'native-host-lock-holder.ps1'),
+      '-TimeoutMs',
+      String(timeoutMs)
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } else {
+    fs.mkdirSync(installDir, { recursive: true });
+    child = spawn(process.env.PYTHON || 'python3', [
+      path.join(__dirname, '..', 'scripts', 'native-host-lock-holder.py'),
+      '--path',
+      path.join(installDir, '.registration.lock'),
+      '--timeout-ms',
+      String(timeoutMs)
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
   }
+  await waitForHolderReady(child, timeoutMs);
+  return { child: child, kind: windows ? 'windows-mutex' : 'posix-flock' };
+}
+
+async function releaseInstallLock(lock) {
+  if (!lock || !lock.child) return;
+  const child = lock.child;
+  if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve();
+    }, 2000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 function registryKey(browser) {
