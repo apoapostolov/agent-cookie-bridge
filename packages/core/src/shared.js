@@ -1,7 +1,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '0.1.0';
+  const VERSION = '1.0.0';
   const NATIVE_HOST_NAME = 'com.agent_cookie_bridge';
 
   const MESSAGE = {

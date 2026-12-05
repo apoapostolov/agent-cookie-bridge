@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Agent Cookie Bridge (Chrome)",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Reads named cookies for allowlisted domains on request from a local host. Sends no telemetry.",
   "permissions": ["cookies", "storage", "nativeMessaging"],
   "host_permissions": ["<all_urls>"],

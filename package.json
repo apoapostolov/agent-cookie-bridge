@@ -1,6 +1,6 @@
 {
   "name": "agent-cookie-bridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Local-only, consent-gated cookie access for AI agents",
   "type": "commonjs",
