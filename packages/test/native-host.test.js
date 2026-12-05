@@ -19,6 +19,18 @@ function makeInstalledLauncher(installDir) {
   return hostPath;
 }
 
+async function waitForPid(file, timeoutMs) {
+  await waitFor(file, timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  let text = '';
+  while (Date.now() < deadline) {
+    text = fs.readFileSync(file, 'utf8').trim();
+    if (/^[1-9][0-9]*$/.test(text)) return Number(text);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('Invalid holder PID marker in ' + file + ': ' + JSON.stringify(text));
+}
+
 function waitFor(file, timeoutMs) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
@@ -269,12 +281,17 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /ACB_TEST_FAIL_PROFILE_COMMIT/);
   assert.match(holder, /ACB_TEST_TRACE_FILE/);
   assert.match(holder, /Write-Trace -Event 'start'/);
+  assert.match(holder, /New-Object System\.IO\.StreamReader\(\[Console\]::OpenStandardInput\(\), \(New-Object System\.Text\.UTF8Encoding\(\$false\)\)\)/);
+  assert.doesNotMatch(holder, /\[Console\]::In\.ReadLine\(\)/);
+  assert.match(holder, /Write-FileAtomic -Path \$env:ACB_TEST_PID_FILE/);
+  assert.match(holder, /Write-FileAtomic -Path \$env:ACB_TEST_PID_FILE_BETWEEN_WRITES/);
+  assert.match(holder, /operation -ne 'install-manifest'/);
   assert.match(holder, /ACB_TEST_DELAY_BETWEEN_WRITES_MS/);
   assert.match(holder, /ACB_TEST_PID_FILE_BETWEEN_WRITES/);
   assert.match(holder, /RESULT /);
   assert.match(holder, /ReleaseMutex\(\)/);
   assert.match(holder, /WriteLine\('READY'\)/);
-  assert.ok(holder.indexOf("WriteLine('READY')") < holder.indexOf('[Console]::In.ReadLine()'));
+  assert.ok(holder.indexOf("WriteLine('READY')") < holder.indexOf('$commandReader.ReadLine()'));
   assert.doesNotMatch(holder, /registration\.lock|claim|trash|stale/i);
 });
 
@@ -299,6 +316,9 @@ test('the POSIX holder validates and writes inside flock', () => {
   assert.match(holder, /print\('READY'/);
   assert.ok(holder.indexOf("print('READY'") < holder.indexOf('sys.stdin.readline()'));
   assert.match(holder, /RESULT /);
+  assert.match(holder, /write_pid_marker/);
+  assert.doesNotMatch(holder, /open\(pid_file, 'w'/);
+  assert.match(holder, /operation not in/);
   assert.doesNotMatch(holder, /owner|stale|claim|trash/i);
 });
 
@@ -391,6 +411,7 @@ test('the protected command refuses a launcher that is not published', async () 
     for (const browser of ['chrome', 'firefox']) {
       await assert.rejects(() => registration.runProtectedRegistration({
         mode: 'register',
+      operation: 'register',
         installDir: installDir,
         browser: browser,
         extensionId: 'abcdefghijklmnop',
@@ -414,6 +435,8 @@ test('the CLI delegates protected writes to the lock holder', async () => {
   assert.match(source, /await registration\.runProtectedRegistration\(/);
   assert.doesNotMatch(source, /acquireInstallLock|releaseInstallLock|assertInstallLockHeld|writeManifest\(|fs\.mkdirSync|fs\.writeFileSync/);
   assert.match(source, /expectedLauncherDigest: registration\.launcherDigestFull\(\)/);
+  assert.match(source, /operation: operation/);
+  assert.match(source, /install-manifest/);
   assert.doesNotMatch(registrationSource, /assertInstallLockHeld|claim|trash|stale|owner token|metadata|lockOwnerIsLive/i);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-lock-'));
@@ -472,8 +495,8 @@ test('killing the holder before its write stops registration and the lock is reu
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const exited = new Promise((resolve) => child.once('close', (code) => resolve(code)));
-    await waitFor(pidFile, 5000);
-    process.kill(Number(fs.readFileSync(pidFile, 'utf8')));
+    const holderPid = await waitForPid(pidFile, 5000);
+    process.kill(holderPid);
     const code = await exited;
     assert.notEqual(code, 0);
     assert.equal(JSON.parse(stderr).error.code, 'LOCK_HOLDER_FAILED');
@@ -506,6 +529,7 @@ test('a slow registration after acquisition is not killed by the acquisition tim
     delete process.env.ACB_TEST_PID_FILE;
     const result = await registration.runProtectedRegistration({
       mode: 'register',
+      operation: 'register',
       installDir: installDir,
       browser: 'chrome',
       extensionId: 'abcdefghijklmnop',
@@ -548,10 +572,10 @@ test('killing the holder between install and profile writes leaves no profile ma
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const exited = new Promise((resolve) => child.once('close', (code) => resolve(code)));
-    await waitFor(pidFile, 5000);
+    const holderPid = await waitForPid(pidFile, 5000);
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-firefox.json')), false);
     assert.equal(fs.existsSync(profileManifest), false);
-    process.kill(Number(fs.readFileSync(pidFile, 'utf8')));
+    process.kill(holderPid);
     const code = await exited;
     assert.notEqual(code, 0);
     assert.equal(JSON.parse(stderr).error.code, 'LOCK_HOLDER_FAILED');
@@ -763,6 +787,7 @@ test('a matching digest prefix with a wrong full digest is refused', async () =>
     const forged = full.slice(0, 12) + tail;
     await assert.rejects(() => registration.runProtectedRegistration({
       mode: 'register',
+      operation: 'register',
       installDir: installDir,
       browser: 'chrome',
       extensionId: 'abcdefghijklmnop',
@@ -872,6 +897,7 @@ test('concurrent protected commands cannot overlap protected writes', async () =
     process.env.ACB_TEST_WRITE_DELAY_MS = '500';
     const commands = ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb'].map((extensionId) => ({
       mode: 'register',
+      operation: 'register',
       installDir: installDir,
       browser: 'chrome',
       extensionId: extensionId,
@@ -896,6 +922,74 @@ test('concurrent protected commands cannot overlap protected writes', async () =
     else process.env.ACB_TEST_TRACE_FILE = originalTrace;
     if (originalDelay === undefined) delete process.env.ACB_TEST_WRITE_DELAY_MS;
     else process.env.ACB_TEST_WRITE_DELAY_MS = originalDelay;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Firefox --write-manifest writes only the install manifest', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-firefox-install-only-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  const profileDir = path.join(root, 'profile');
+  try {
+    makeInstalledLauncher(installDir);
+    const installOnly = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--write-manifest'], { encoding: 'utf8' });
+    assert.equal(installOnly.status, 0, installOnly.stderr);
+    assert.equal(JSON.parse(installOnly.stdout).data.manifestPath, path.join(installDir, 'native-host-firefox.json'));
+    assert.equal(JSON.parse(installOnly.stdout).data.installManifestPath, undefined);
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-firefox.json')), true);
+    assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), false);
+
+    const register = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8' });
+    assert.equal(register.status, 0, register.stderr);
+    assert.equal(JSON.parse(register.stdout).data.manifestPath, path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json'));
+    assert.equal(JSON.parse(register.stdout).data.installManifestPath, path.join(installDir, 'native-host-firefox.json'));
+    assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Windows holder reads UTF-8 command paths', async () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-unicode-path-'));
+  const installDir = path.join(root, '桥');
+  try {
+    const hostPath = registration.launcherPath(installDir);
+    const result = await registration.runProtectedRegistration({
+      mode: 'register',
+      operation: 'install-manifest',
+      installDir: installDir,
+      browser: 'chrome',
+      extensionId: 'abcdefghijklmnop',
+      hostPath: hostPath,
+      manifest: registration.buildManifest({ browser: 'chrome', extensionId: 'abcdefghijklmnop', hostPath: hostPath }),
+      expectedLauncherDigest: registration.launcherDigestFull(),
+      launcherTemplate: registration.launcherTemplatePath(),
+      nodePath: process.execPath,
+      hostScriptPath: nativeHost
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.data.manifestPath, path.join(installDir, 'native-host-chrome.json'));
+    assert.equal(fs.existsSync(result.data.manifestPath), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('invalid holder PID markers are rejected before signaling', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-invalid-pid-'));
+  try {
+    const empty = path.join(root, 'empty.pid');
+    const zero = path.join(root, 'zero.pid');
+    const invalid = path.join(root, 'invalid.pid');
+    fs.writeFileSync(empty, '');
+    fs.writeFileSync(zero, '0');
+    fs.writeFileSync(invalid, 'not-a-pid');
+    await assert.rejects(() => waitForPid(empty, 100), /Invalid holder PID marker/);
+    await assert.rejects(() => waitForPid(zero, 100), /Invalid holder PID marker/);
+    await assert.rejects(() => waitForPid(invalid, 100), /Invalid holder PID marker/);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

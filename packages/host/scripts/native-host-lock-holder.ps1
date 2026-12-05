@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 function Get-LauncherHash {
   param(
@@ -88,7 +89,7 @@ function Write-ManifestPair {
     foreach ($path in $Paths) { $stages += New-StagedFile -Path $path -Text $Text }
     $between = 0
     if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BETWEEN_WRITES_MS, [ref]$between) -and $between -gt 0) {
-      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { [System.IO.File]::WriteAllText($env:ACB_TEST_PID_FILE_BETWEEN_WRITES, [string]$PID) }
+      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { Write-FileAtomic -Path $env:ACB_TEST_PID_FILE_BETWEEN_WRITES -Text ([string]$PID) }
       Start-Sleep -Milliseconds $between
     }
 
@@ -209,10 +210,14 @@ function Invoke-RegistrationCommand {
 
     $delay = 0
     if ([int]::TryParse([string]$env:ACB_TEST_DELAY_MS, [ref]$delay) -and $delay -gt 0) {
-      if ($env:ACB_TEST_PID_FILE) { [System.IO.File]::WriteAllText($env:ACB_TEST_PID_FILE, [string]$PID) }
+      if ($env:ACB_TEST_PID_FILE) { Write-FileAtomic -Path $env:ACB_TEST_PID_FILE -Text ([string]$PID) }
       Start-Sleep -Milliseconds $delay
     }
 
+    $operation = [string]$Command.operation
+    if ($operation -ne 'install-manifest' -and $operation -ne 'register') {
+      Fail-Command -Code 'LOCK_HOLDER_FAILED' -Message ('unsupported registration operation: ' + $operation)
+    }
     $browser = [string]$Command.browser
     $installDir = [string]$Command.installDir
     $manifestName = if ($browser -eq 'chrome') { 'native-host-chrome.json' } else { 'native-host-firefox.json' }
@@ -220,7 +225,7 @@ function Invoke-RegistrationCommand {
     $manifestText = $Command.manifest | ConvertTo-Json -Depth 6
     $data = @{ manifestPath = $installManifest }
 
-    if ($browser -eq 'firefox') {
+    if ($operation -eq 'register' -and $browser -eq 'firefox') {
       $profileDir = ([string]$Command.profileDir).Trim()
       if ([string]::IsNullOrWhiteSpace($profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message 'Firefox registration needs a profile directory'
@@ -278,7 +283,8 @@ try {
       exit 0
     }
 
-    $line = [Console]::In.ReadLine()
+    $commandReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+    $line = $commandReader.ReadLine()
     if (-not $line) {
       Write-Failure -Code 'LOCK_HOLDER_FAILED' -Message 'no registration command was received'
       exit 1

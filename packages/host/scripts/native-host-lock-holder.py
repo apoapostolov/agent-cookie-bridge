@@ -45,6 +45,11 @@ def read_sidecar(path):
     return values
 
 
+def write_pid_marker(path, pid):
+    stage = stage_text(path, str(pid) + '\n')
+    os.replace(stage, path)
+
+
 def write_text_atomic(path, text):
     directory = os.path.dirname(path)
     if directory and not os.path.isdir(directory):
@@ -99,8 +104,7 @@ def write_manifest_pair(paths, text):
         if between > 0:
             pid_file = os.environ.get('ACB_TEST_PID_FILE_BETWEEN_WRITES')
             if pid_file:
-                with open(pid_file, 'w', encoding='utf-8') as handle:
-                    handle.write(str(os.getpid()))
+                write_pid_marker(pid_file, os.getpid())
             time.sleep(between / 1000.0)
 
         trace('start')
@@ -198,10 +202,12 @@ def run_command(command):
         if delay > 0:
             pid_file = os.environ.get('ACB_TEST_PID_FILE')
             if pid_file:
-                with open(pid_file, 'w', encoding='utf-8') as handle:
-                    handle.write(str(os.getpid()))
+                write_pid_marker(pid_file, os.getpid())
             time.sleep(delay / 1000.0)
 
+        operation = command.get('operation', '')
+        if operation not in ('install-manifest', 'register'):
+            raise ValueError(('LOCK_HOLDER_FAILED', 'unsupported registration operation: ' + operation))
         browser = command.get('browser')
         install_dir = command.get('installDir', '')
         manifest_name = 'native-host-chrome.json' if browser == 'chrome' else 'native-host-firefox.json'
@@ -209,7 +215,7 @@ def run_command(command):
         manifest_text = json.dumps(command.get('manifest', {}), indent=2) + '\n'
 
         data = {'manifestPath': install_manifest}
-        if browser == 'firefox':
+        if operation == 'register' and browser == 'firefox':
             profile_dir = str(command.get('profileDir', '')).strip()
             if not profile_dir:
                 raise ValueError(('WRITE_FAILED', 'Firefox registration needs a profile directory'))

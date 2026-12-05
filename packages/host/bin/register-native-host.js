@@ -45,14 +45,16 @@ async function main() {
   }
 
   if (flags['write-manifest'] === true || browser === 'firefox') {
+    const operation = flags['write-manifest'] === true ? 'install-manifest' : 'register';
     let profileDir = '';
-    if (browser === 'firefox') {
+    if (operation === 'register' && browser === 'firefox') {
       if (typeof flags['profile-dir'] !== 'string' || !flags['profile-dir'].trim()) throw new Error('Firefox registration needs --profile-dir');
       profileDir = flags['profile-dir'].trim();
       if (!path.isAbsolute(profileDir)) throw new Error('Firefox profile directory must be absolute: ' + profileDir);
     }
     const result = await registration.runProtectedRegistration({
       mode: 'register',
+      operation: operation,
       installDir: installDir,
       browser: browser,
       extensionId: flags['extension-id'],
