@@ -61,7 +61,7 @@ node packages/host/bin/bridge.js serve
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id>
 ```
 
-The script writes the shared wrapper `native-host.cmd` and `native-host-chrome.json` under `%LOCALAPPDATA%\AgentCookieBridge`, then points the Chrome registry key for `com.agent_cookie_bridge` at that Chrome manifest. Use `-DryRun` first to see the exact paths.
+The script compiles `native-host-launch.rs` to `native-host.exe` and writes `native-host-chrome.json` under `%LOCALAPPDATA%\AgentCookieBridge`, then points the Chrome registry key for `com.agent_cookie_bridge` at that Chrome manifest. Use `-DryRun` first to see the exact paths.
 
 ### Firefox and Zen
 
@@ -76,14 +76,14 @@ The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBr
 
 ### Register both browsers
 
-Register Chrome first, then Firefox. Each browser gets its own manifest, so the second command leaves the first registration intact, and both manifests use the same `native-host.cmd` wrapper.
+Register Chrome first, then Firefox. Each browser gets its own manifest, so the second command leaves the first registration intact, and both manifests use the same `native-host.exe` launcher.
 
 ```bash
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id> -DryRun
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>" -DryRun
 ```
 
-Drop `-DryRun` to write the wrapper, manifests and profile copy, and to set the Chrome registry key.
+Drop `-DryRun` to compile the launcher, write the manifests and profile copy, and set the Chrome and Mozilla registry keys.
 
 ## Use
 

@@ -104,11 +104,11 @@ function waitForFile(predicate, timeoutMs) {
 }
 
 test('native messaging manifests carry the correct origin keys', () => {
-  const chrome = registration.buildManifest({ browser: 'chrome', extensionId: 'abcdefghijklmnop', hostPath: 'C:/native-host.cmd' });
+  const chrome = registration.buildManifest({ browser: 'chrome', extensionId: 'abcdefghijklmnop', hostPath: 'C:/native-host.exe' });
   assert.deepEqual(chrome.allowed_origins, ['chrome-extension://abcdefghijklmnop/']);
   assert.equal(chrome.allowed_extensions, undefined);
 
-  const firefox = registration.buildManifest({ browser: 'firefox', hostPath: 'C:/native-host.cmd' });
+  const firefox = registration.buildManifest({ browser: 'firefox', hostPath: 'C:/native-host.exe' });
   assert.deepEqual(firefox.allowed_extensions, ['bridge@agent-cookie-bridge.local']);
   assert.equal(firefox.allowed_origins, undefined);
   assert.equal(registration.registryKey('chrome').endsWith(core.NATIVE_HOST_NAME), true);
@@ -116,7 +116,7 @@ test('native messaging manifests carry the correct origin keys', () => {
 
 test('Chrome and Firefox use separate manifest files in one install directory', () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-registration-'));
-  const hostPath = 'C:/native-host.cmd';
+  const hostPath = 'C:/native-host.exe';
   try {
     assert.equal(registration.manifestFileName('chrome'), 'native-host-chrome.json');
     assert.equal(registration.manifestFileName('firefox'), 'native-host-firefox.json');
@@ -128,14 +128,19 @@ test('Chrome and Firefox use separate manifest files in one install directory', 
     assert.equal(path.basename(firefoxWrite.path), 'native-host-firefox.json');
     assert.equal(path.basename(chromeWrite.path), 'native-host-chrome.json');
     assert.equal(fs.readFileSync(firefoxWrite.path, 'utf8'), beforeChrome);
+    assert.equal(JSON.parse(beforeChrome).path, hostPath);
     assert.deepEqual(JSON.parse(beforeChrome).allowed_extensions, ['bridge@agent-cookie-bridge.local']);
+    assert.equal(chromeWrite.manifest.path, hostPath);
     assert.deepEqual(JSON.parse(fs.readFileSync(chromeWrite.path, 'utf8')).allowed_origins, ['chrome-extension://abcdefghijklmnop/']);
     assert.equal(JSON.parse(fs.readFileSync(chromeWrite.path, 'utf8')).allowed_extensions, undefined);
 
     const script = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'register-native-host.ps1'), 'utf8');
     assert.match(script, /native-host-chrome\.json/);
     assert.match(script, /native-host-firefox\.json/);
-    assert.match(script, /native-host\.cmd/);
+    assert.match(script, /native-host-launch\.rs/);
+    assert.match(script, /native-host\.exe/);
+    assert.match(script, /rustc/);
+    assert.match(script, /HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
