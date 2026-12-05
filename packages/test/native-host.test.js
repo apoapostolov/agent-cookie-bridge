@@ -193,14 +193,161 @@ test('the shipped launcher source and binary carry no machine paths', () => {
   assert.match(source, /native-host-launch\.cfg/);
 });
 
-test('registration publishes the launcher under a lock with atomic file writes', () => {
+// True cross-session concurrency is not started on this host. Behavioral tests exercise registration;
+// this test states the remaining limit by asserting the lock and commit order in the script itself.
+test('registration publishes and commits runtime config inside one global lock', () => {
   const script = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'register-native-host.ps1'), 'utf8');
-  assert.match(script, /System\.Threading\.Mutex/);
-  assert.match(script, /WaitOne\(10000\)/);
+  const at = (needle, start = 0) => {
+    const index = script.indexOf(needle, start);
+    assert.notEqual(index, -1, 'missing registration step: ' + needle);
+    return index;
+  };
+
+  const globalMutex = at('Global\\AgentCookieBridge-NativeHost-Registration');
+  const wait = at('$waitResult = $mutex.WaitOne(10000)', globalMutex);
+  const abandoned = at('catch [System.Threading.AbandonedMutexException]', wait);
+  const node = at('$nodePath = Get-NodePath', abandoned);
+  const hostScript = at('$hostScript = Get-HostScriptPath', node);
+  const publish = at('Publish-Launcher -Source $launcherTemplate -Destination $exePath', hostScript);
+  const stage = at('$stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText', publish);
+  const manifest = at('Write-FileAtomic -Path $manifestPath -Text $manifestText', stage);
+  const chromeRegistry = at('New-Item -Path $chromeKey -Force | Out-Null', manifest);
+  const firefoxProfile = at('Write-FileAtomic -Path (Join-Path $targetDir ($name + \'.json\')) -Text $manifestText', chromeRegistry);
+  const commit = at('Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig', firefoxProfile);
+  const release = at('$mutex.ReleaseMutex()', commit);
+
+  assert.ok(globalMutex < wait);
+  assert.ok(wait < abandoned);
+  assert.ok(wait < node && node < hostScript && hostScript < publish);
+  assert.ok(publish < stage && stage < manifest);
+  assert.ok(manifest < chromeRegistry && chromeRegistry < firefoxProfile);
+  assert.ok(firefoxProfile < commit && commit < release);
+  assert.match(script, /Resolve-AbsolutePath -Path \$ProfileDir/);
   assert.match(script, /\[System\.IO\.File\]::Replace/);
   assert.match(script, /\[System\.IO\.File\]::Move/);
   assert.match(script, /Get-LauncherHash/);
-  assert.match(script, /configText = 'node=' \+ \$nodePath/);
-  assert.match(script, /hostScript=' \+ \$hostScript/);
   assert.doesNotMatch(script, /rustc/);
+});
+
+function runRegistrationHarness(root, profileDir) {
+  const installDir = path.join(root, 'AgentCookieBridge');
+  const workDir = path.join(root, 'cwd');
+  const tracePath = path.join(root, 'trace.txt');
+  fs.mkdirSync(workDir, { recursive: true });
+  const result = spawnSync('powershell.exe', [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    path.resolve(__dirname, 'fixtures', 'register-native-host-harness.ps1'),
+    '-ScriptPath',
+    path.resolve(__dirname, '..', 'host', 'scripts', 'register-native-host.ps1'),
+    '-InstallDir',
+    root,
+    '-WorkDir',
+    workDir,
+    '-ProfileDir',
+    profileDir,
+    '-TracePath',
+    tracePath
+  ], { encoding: 'utf8', timeout: 30000 });
+  const trace = fs.existsSync(tracePath)
+    ? fs.readFileSync(tracePath, 'utf8').split(/\r?\n/).filter(Boolean)
+    : [];
+  return { result: result, trace: trace, installDir: installDir, workDir: workDir };
+}
+
+test('registration publishes a launcher and resolves a relative Firefox profile in one run', () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-register-'));
+  try {
+    const run = runRegistrationHarness(root, 'profile');
+    const details = run.result.stderr + '\n' + run.trace.join('\n');
+    assert.equal(run.result.status, 0, details);
+    assert.ok(run.trace.includes('registry-new:HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\com.agent_cookie_bridge'), details);
+    assert.ok(run.trace.some((line) => line.startsWith('registry-set:HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\')), details);
+
+    const exe = registration.launcherPath(run.installDir);
+    const config = fs.readFileSync(registration.launcherConfigPath(run.installDir), 'utf8');
+    assert.ok(fs.existsSync(exe));
+    assert.match(config, /^node=.+\.exe\r?$/m);
+    assert.match(config, /^hostScript=.+native-host\.js\r?$/m);
+
+    const installManifest = path.join(run.installDir, 'native-host-firefox.json');
+    const profileManifest = path.join(run.workDir, 'profile', 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
+    assert.equal(JSON.parse(fs.readFileSync(installManifest, 'utf8')).path, exe);
+    assert.equal(JSON.parse(fs.readFileSync(profileManifest, 'utf8')).path, exe);
+    assert.equal(fs.readdirSync(run.installDir).some((name) => name.includes('.tmp-')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a failed Firefox registration leaves the active launcher config unchanged', () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-register-fail-'));
+  const installDir = path.join(root, 'AgentCookieBridge');
+  const workDir = path.join(root, 'cwd');
+  const configPath = registration.launcherConfigPath(installDir);
+  const oldConfig = 'node=old.exe\r\nhostScript=old.js\r\n';
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.mkdirSync(path.join(workDir, 'profile'), { recursive: true });
+    fs.writeFileSync(configPath, oldConfig);
+    fs.writeFileSync(path.join(workDir, 'profile', 'native-messaging-hosts'), 'blocker');
+
+    const run = runRegistrationHarness(root, 'profile');
+    assert.notEqual(run.result.status, 0);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), oldConfig);
+    assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.tmp-')), false);
+    assert.doesNotMatch(run.result.stdout, /registered launcher config/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Node manifest writers refuse a launcher that is not published', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-unpublished-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  const profileDir = path.join(root, 'profile');
+  const cases = [
+    ['--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'],
+    ['--browser', 'firefox', '--profile-dir', profileDir]
+  ];
+  try {
+    for (const args of cases) {
+      const result = spawnSync(process.execPath, [cli, '--install-dir', installDir].concat(args), { encoding: 'utf8' });
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
+    }
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
+    assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Node manifest writers publish manifests only for an installed launcher', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-installed-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  const profileDir = path.join(root, 'profile');
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    const exe = registration.launcherPath(installDir);
+    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+
+    const chrome = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+    assert.equal(chrome.status, 0, chrome.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'native-host-chrome.json'), 'utf8')).path, exe);
+
+    const firefox = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8' });
+    assert.equal(firefox.status, 0, firefox.stderr);
+    const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
+    assert.equal(JSON.parse(fs.readFileSync(profileManifest, 'utf8')).path, exe);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

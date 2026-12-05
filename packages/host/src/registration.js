@@ -4,6 +4,7 @@ const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
 
 const LAUNCHER_NAME = 'native-host-v1.exe';
+const SIDECAR_NAME = 'native-host-launch.cfg';
 
 function buildManifest(options) {
   const input = options || {};
@@ -39,10 +40,48 @@ function writeManifest(options) {
   return { manifest: manifest, path: file };
 }
 
-function launcherPath(installDir) {
+function launcherDigest() {
   const template = path.join(__dirname, '..', 'bin', LAUNCHER_NAME);
-  const digest = crypto.createHash('sha256').update(fs.readFileSync(template)).digest('hex').slice(0, 12);
-  return path.join(installDir, 'native-host-v1-' + digest + '.exe');
+  return crypto.createHash('sha256').update(fs.readFileSync(template)).digest('hex').slice(0, 12);
+}
+
+function launcherPath(installDir) {
+  return path.join(installDir, 'native-host-v1-' + launcherDigest() + '.exe');
+}
+
+function launcherConfigPath(installDir) {
+  return path.join(installDir, SIDECAR_NAME);
+}
+
+function installationError(message) {
+  const error = new Error(message);
+  error.code = 'LAUNCHER_NOT_INSTALLED';
+  return error;
+}
+
+function readLauncherConfig(configPath) {
+  const values = { node: '', hostScript: '' };
+  for (const line of fs.readFileSync(configPath, 'utf8').split(/\r?\n/)) {
+    if (line.startsWith('node=')) values.node = line.slice('node='.length);
+    if (line.startsWith('hostScript=')) values.hostScript = line.slice('hostScript='.length);
+  }
+  return values;
+}
+
+function ensureLauncherInstalled(hostPath) {
+  if (!path.isAbsolute(hostPath)) throw installationError('Launcher path must be absolute: ' + hostPath);
+  if (!fs.existsSync(hostPath)) throw installationError('Launcher is not published: ' + hostPath);
+
+  const actual = crypto.createHash('sha256').update(fs.readFileSync(hostPath)).digest('hex').slice(0, 12);
+  if (actual !== launcherDigest()) throw installationError('Launcher hash mismatch: ' + hostPath);
+
+  const configPath = launcherConfigPath(path.dirname(hostPath));
+  if (!fs.existsSync(configPath)) throw installationError('Launcher config is not published: ' + configPath);
+  const config = readLauncherConfig(configPath);
+  if (!config.node || !config.hostScript) {
+    throw installationError('Launcher config must define node and hostScript: ' + configPath);
+  }
+  return { hostPath: hostPath, configPath: configPath, config: config };
 }
 
 function registryKey(browser) {
@@ -51,4 +90,12 @@ function registryKey(browser) {
   throw new Error('Browser must be chrome or firefox');
 }
 
-module.exports = { buildManifest, manifestFileName, writeManifest, registryKey, launcherPath };
+module.exports = {
+  buildManifest,
+  manifestFileName,
+  writeManifest,
+  registryKey,
+  launcherPath,
+  launcherConfigPath,
+  ensureLauncherInstalled
+};
