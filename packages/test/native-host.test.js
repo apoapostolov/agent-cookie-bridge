@@ -244,21 +244,32 @@ test('PowerShell registration uses only the named mutex for mutual exclusion', (
   assert.doesNotMatch(script, /rustc/);
 });
 
-test('the Windows lock holder uses the named mutex and no file lock', () => {
+test('the Windows holder validates and writes inside the named mutex', () => {
   const holder = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'native-host-lock-holder.ps1'), 'utf8');
   assert.match(holder, /Global\\AgentCookieBridge-NativeHost-Registration-/);
   assert.match(holder, /catch \[System\.Threading\.AbandonedMutexException\]/);
-  assert.match(holder, /WriteLine\('READY'\)/);
+  assert.match(holder, /CommandMode/);
+  assert.match(holder, /ConvertFrom-Json/);
+  assert.match(holder, /expectedLauncherDigest/);
+  assert.match(holder, /native-host-launch\.cfg/);
+  assert.match(holder, /IsPathRooted/);
+  assert.match(holder, /Write-FileAtomic/);
+  assert.match(holder, /RESULT /);
   assert.match(holder, /ReleaseMutex\(\)/);
-  assert.doesNotMatch(holder, /registration\.lock|claim|trash|owner|stale/i);
+  assert.doesNotMatch(holder, /registration\.lock|claim|trash|stale/i);
 });
 
-test('the POSIX lock holder uses flock as an OS-owned lock', () => {
+test('the POSIX holder validates and writes inside flock', () => {
   const holder = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'native-host-lock-holder.py'), 'utf8');
   assert.match(holder, /fcntl\.flock/);
   assert.match(holder, /LOCK_EX \| fcntl\.LOCK_NB/);
-  assert.match(holder, /print\('READY'/);
-  assert.match(holder, /sys\.stdin\.buffer\.read\(\)/);
+  assert.match(holder, /'--command'/);
+  assert.match(holder, /json\.loads/);
+  assert.match(holder, /expectedLauncherDigest/);
+  assert.match(holder, /native-host-launch\.cfg/);
+  assert.match(holder, /os\.path\.isabs/);
+  assert.match(holder, /os\.replace/);
+  assert.match(holder, /RESULT /);
   assert.doesNotMatch(holder, /owner|stale|claim|trash/i);
 });
 
@@ -363,24 +374,14 @@ test('the Node manifest writers refuse a launcher that is not published', () => 
   }
 });
 
-test('the Node manifest writers use the shared OS lock', async () => {
+test('the CLI delegates protected writes to the lock holder', async () => {
   const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
   const source = fs.readFileSync(cli, 'utf8');
   const registrationSource = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'src', 'registration.js'), 'utf8');
-  assert.equal(source.split('await registration.acquireInstallLock(installDir)').length - 1, 2);
-  assert.equal(source.split('await registration.releaseInstallLock(lock)').length - 1, 2);
-  assert.equal(source.split('registration.assertInstallLockHeld(lock);').length - 1, 5);
-  assert.match(source, /assertInstallLockHeld\(lock\);\s*registration\.ensureLauncherInstalled/);
-  assert.match(source, /assertInstallLockHeld\(lock\);\s*const written = registration\.writeManifest/);
-  assert.match(source, /assertInstallLockHeld\(lock\);\s*fs\.mkdirSync\(targetDir/);
-  assert.doesNotMatch(registrationSource, /claim|trash|stale|owner token|metadata|lockOwnerIsLive/i);
-  const firstLock = source.indexOf('await registration.acquireInstallLock(installDir)');
-  const manifestWrite = source.indexOf('registration.writeManifest(', firstLock);
-  const firefoxBranch = source.indexOf("if (browser === 'firefox')", firstLock);
-  const secondLock = source.indexOf('await registration.acquireInstallLock(installDir)', firefoxBranch);
-  const profileWrite = source.indexOf('fs.mkdirSync(targetDir', secondLock);
-  assert.ok(firstLock < manifestWrite);
-  assert.ok(secondLock < profileWrite);
+  assert.match(source, /await registration\.runProtectedRegistration\(/);
+  assert.doesNotMatch(source, /acquireInstallLock|releaseInstallLock|assertInstallLockHeld|writeManifest\(|fs\.mkdirSync|fs\.writeFileSync/);
+  assert.match(source, /expectedLauncherDigest: registration\.launcherDigest\(\)/);
+  assert.doesNotMatch(registrationSource, /assertInstallLockHeld|claim|trash|stale|owner token|metadata|lockOwnerIsLive/i);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-lock-'));
   try {
@@ -416,31 +417,42 @@ test('holder TIMEOUT and premature exit map to distinct errors', async () => {
   await assert.rejects(() => registration.waitForHolderReady(failedChild, 1000, failedState), (error) => error.code === 'LOCK_HOLDER_FAILED' && error.diagnostic.includes('permission denied'));
 });
 
-test('a holder exit after READY blocks manifest and profile writes', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-lock-lost-'));
+test('killing the holder before its write stops registration and the lock is reusable', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-holder-kill-'));
   const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
-  const preload = path.resolve(__dirname, 'fixtures', 'lock-lost-preload.js');
   const installDir = path.join(root, 'install');
-  const profileDir = path.join(root, 'profile');
+  const pidFile = path.join(root, 'holder.pid');
+  const args = ['--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'];
   try {
     fs.mkdirSync(installDir, { recursive: true });
     const exe = registration.launcherPath(installDir);
     fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
     fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
-    const cases = [
-      ['--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'],
-      ['--browser', 'firefox', '--profile-dir', profileDir]
-    ];
-    for (const args of cases) {
-      const result = spawnSync(process.execPath, ['--require', preload, cli, '--install-dir', installDir].concat(args), { encoding: 'utf8', timeout: 10000 });
-      assert.equal(result.status, 1, result.stderr);
-      const output = JSON.parse(result.stderr);
-      assert.equal(output.error.code, 'LOCK_HOLDER_FAILED');
-      assert.match(output.error.message, /lock holder failed/);
-      assert.match(output.error.message, /signal=SIGTERM|exit code=/);
-    }
+
+    const child = spawn(process.execPath, [cli].concat(args), {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { ACB_TEST_DELAY_MS: '2000', ACB_TEST_PID_FILE: pidFile }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.once('close', (code) => resolve(code)));
+    await waitFor(pidFile, 5000);
+    process.kill(Number(fs.readFileSync(pidFile, 'utf8')));
+    const code = await exited;
+    assert.notEqual(code, 0);
+    assert.equal(JSON.parse(stderr).error.code, 'LOCK_HOLDER_FAILED');
+    assert.equal(stdout.trim(), '');
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
-    assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), false);
+
+    const retryEnv = Object.assign({}, process.env);
+    delete retryEnv.ACB_TEST_DELAY_MS;
+    delete retryEnv.ACB_TEST_PID_FILE;
+    const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'native-host-chrome.json'), 'utf8')).path, exe);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

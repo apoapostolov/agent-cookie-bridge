@@ -161,11 +161,6 @@ function waitForHolderReady(child, timeoutMs, state) {
   });
 }
 
-function assertInstallLockHeld(lock) {
-  if (!lock || !lock.state) throw holderFailureError({ diagnostic: 'no lock state' });
-  if (lock.state.failure) throw lock.state.failure;
-}
-
 function pythonCommand() {
   return process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 }
@@ -216,6 +211,103 @@ async function releaseInstallLock(lock) {
   });
 }
 
+async function runProtectedRegistration(command, timeoutMs = 10000) {
+  const windows = process.platform === 'win32';
+  const child = windows
+    ? spawn('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      path.join(__dirname, '..', 'scripts', 'native-host-lock-holder.ps1'),
+      '-CommandMode',
+      '-TimeoutMs',
+      String(timeoutMs)
+    ], { stdio: ['pipe', 'pipe', 'pipe'] })
+    : spawn(pythonCommand(), [
+      path.join(__dirname, '..', 'scripts', 'native-host-lock-holder.py'),
+      '--command',
+      '--path',
+      path.join(command.installDir, '.registration.lock'),
+      '--timeout-ms',
+      String(timeoutMs)
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let spawnError = '';
+    let exitInfo = '';
+    let settled = false;
+    const diagnostic = () => ['stdout: ' + stdout.trim(), 'stderr: ' + (stderr || spawnError).trim(), exitInfo].filter(Boolean).join(' | ');
+    const finishError = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const finish = () => {
+      if (settled) return;
+      const lines = stdout.split(/\r?\n/);
+      if (lines.includes('TIMEOUT')) {
+        finishError(lockTimeoutError());
+        return;
+      }
+      const resultLine = lines.find((line) => line.startsWith('RESULT '));
+      if (!resultLine) {
+        finishError(holderFailureError({ diagnostic: diagnostic() }));
+        return;
+      }
+      let result;
+      try {
+        result = JSON.parse(resultLine.slice('RESULT '.length));
+      } catch (error) {
+        finishError(holderFailureError({ diagnostic: diagnostic() }));
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (result.ok) {
+        resolve(result);
+        return;
+      }
+      const code = result.error && result.error.code;
+      const message = (result.error && result.error.message) || 'lock holder reported failure';
+      if (code === 'LOCK_HOLDER_FAILED') {
+        reject(holderFailureError({ diagnostic: message + ' | ' + diagnostic() }));
+        return;
+      }
+      const error = new Error(message);
+      error.code = code || 'LOCK_HOLDER_FAILED';
+      error.diagnostic = diagnostic();
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finishError(lockTimeoutError());
+    }, timeoutMs + 250);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (error) => {
+      spawnError = error.message;
+    });
+    child.on('close', (code, signal) => {
+      exitInfo = 'exit code=' + code + ' signal=' + (signal || 'none');
+      finish();
+    });
+    try {
+      child.stdin.write(JSON.stringify(command) + '\n');
+      child.stdin.end();
+    } catch (error) {
+      spawnError = error.message;
+    }
+  });
+}
+
 function registryKey(browser) {
   if (browser === 'chrome') return 'HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
   if (browser === 'firefox') return 'HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
@@ -232,7 +324,8 @@ module.exports = {
   ensureLauncherInstalled,
   acquireInstallLock,
   releaseInstallLock,
-  assertInstallLockHeld,
   waitForHolderReady,
-  pythonCommand
+  runProtectedRegistration,
+  pythonCommand,
+  launcherDigest
 };
