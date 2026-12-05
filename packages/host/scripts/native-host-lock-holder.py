@@ -91,6 +91,14 @@ def run_command(command):
         install_manifest = os.path.join(install_dir, manifest_name)
         write_json(install_manifest, command.get('manifest', {}))
 
+        between_delay = int(os.environ.get('ACB_TEST_DELAY_BETWEEN_WRITES_MS', '0') or 0)
+        if between_delay > 0:
+            between_pid_file = os.environ.get('ACB_TEST_PID_FILE_BETWEEN_WRITES')
+            if between_pid_file:
+                with open(between_pid_file, 'w', encoding='utf-8') as handle:
+                    handle.write(str(os.getpid()))
+            time.sleep(between_delay / 1000.0)
+
         data = {'manifestPath': install_manifest}
         if browser == 'firefox':
             profile_dir = command.get('profileDir', '')
@@ -121,8 +129,8 @@ try:
                 sys.exit(2)
             time.sleep(0.05)
 
+    print('READY', flush=True)
     if not args.command:
-        print('READY', flush=True)
         sys.stdin.buffer.read()
         sys.exit(0)
 

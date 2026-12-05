@@ -46,15 +46,18 @@ function Write-FileAtomic {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
   }
   $temp = $Path + '.tmp-' + [Guid]::NewGuid().ToString('N')
+  $backup = $Path + '.bak-' + [Guid]::NewGuid().ToString('N')
   try {
     [System.IO.File]::WriteAllText($temp, $Text, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) {
-      [System.IO.File]::Replace($temp, $Path, $null)
+      [System.IO.File]::Replace($temp, $Path, $backup)
+      if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
     } else {
       [System.IO.File]::Move($temp, $Path)
     }
   } finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
   }
 }
 
@@ -115,6 +118,12 @@ function Invoke-RegistrationCommand {
     $manifestText = $Command.manifest | ConvertTo-Json -Depth 6
     Write-FileAtomic -Path $installManifest -Text $manifestText
 
+    $betweenWritesDelay = 0
+    if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BETWEEN_WRITES_MS, [ref]$betweenWritesDelay) -and $betweenWritesDelay -gt 0) {
+      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { [System.IO.File]::WriteAllText($env:ACB_TEST_PID_FILE_BETWEEN_WRITES, [string]$PID) }
+      Start-Sleep -Milliseconds $betweenWritesDelay
+    }
+
     $data = @{ manifestPath = $installManifest }
     if ($browser -eq 'firefox') {
       $profileDir = [string]$Command.profileDir
@@ -151,8 +160,9 @@ try {
       $acquired = $true
     }
 
+    [Console]::Out.WriteLine('READY')
+    [Console]::Out.Flush()
     if (-not $CommandMode) {
-      Write-Output 'READY'
       [Console]::In.ReadToEnd() | Out-Null
       exit 0
     }

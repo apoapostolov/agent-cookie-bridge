@@ -239,11 +239,19 @@ async function runProtectedRegistration(command, timeoutMs = 10000) {
     let spawnError = '';
     let exitInfo = '';
     let settled = false;
+    let readySeen = false;
+    let timer = null;
     const diagnostic = () => ['stdout: ' + stdout.trim(), 'stderr: ' + (stderr || spawnError).trim(), exitInfo].filter(Boolean).join(' | ');
+    const clearAcquisitionTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
     const finishError = (error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearAcquisitionTimer();
       reject(error);
     };
     const finish = () => {
@@ -266,7 +274,7 @@ async function runProtectedRegistration(command, timeoutMs = 10000) {
         return;
       }
       settled = true;
-      clearTimeout(timer);
+      clearAcquisitionTimer();
       if (result.ok) {
         resolve(result);
         return;
@@ -282,12 +290,17 @@ async function runProtectedRegistration(command, timeoutMs = 10000) {
       error.diagnostic = diagnostic();
       reject(error);
     };
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      if (readySeen) return;
       child.kill();
       finishError(lockTimeoutError());
     }, timeoutMs + 250);
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString();
+      if (!readySeen && stdout.split(/\r?\n/).some((line) => line.trim() === 'READY')) {
+        readySeen = true;
+        clearAcquisitionTimer();
+      }
     });
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString();

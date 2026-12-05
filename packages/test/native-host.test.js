@@ -254,8 +254,12 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /native-host-launch\.cfg/);
   assert.match(holder, /IsPathRooted/);
   assert.match(holder, /Write-FileAtomic/);
+  assert.match(holder, /ACB_TEST_DELAY_BETWEEN_WRITES_MS/);
+  assert.match(holder, /ACB_TEST_PID_FILE_BETWEEN_WRITES/);
   assert.match(holder, /RESULT /);
   assert.match(holder, /ReleaseMutex\(\)/);
+  assert.match(holder, /WriteLine\('READY'\)/);
+  assert.ok(holder.indexOf("WriteLine('READY')") < holder.indexOf('[Console]::In.ReadLine()'));
   assert.doesNotMatch(holder, /registration\.lock|claim|trash|stale/i);
 });
 
@@ -269,6 +273,10 @@ test('the POSIX holder validates and writes inside flock', () => {
   assert.match(holder, /native-host-launch\.cfg/);
   assert.match(holder, /os\.path\.isabs/);
   assert.match(holder, /os\.replace/);
+  assert.match(holder, /ACB_TEST_DELAY_BETWEEN_WRITES_MS/);
+  assert.match(holder, /ACB_TEST_PID_FILE_BETWEEN_WRITES/);
+  assert.match(holder, /print\('READY'/);
+  assert.ok(holder.indexOf("print('READY'") < holder.indexOf('sys.stdin.readline()'));
   assert.match(holder, /RESULT /);
   assert.doesNotMatch(holder, /owner|stale|claim|trash/i);
 });
@@ -453,6 +461,91 @@ test('killing the holder before its write stops registration and the lock is reu
     const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
     assert.equal(retry.status, 0, retry.stderr);
     assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'native-host-chrome.json'), 'utf8')).path, exe);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a slow registration after acquisition is not killed by the acquisition timer', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-slow-holder-'));
+  const installDir = path.join(root, 'install');
+  const originalDelay = process.env.ACB_TEST_DELAY_MS;
+  const originalPidFile = process.env.ACB_TEST_PID_FILE;
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    const exe = registration.launcherPath(installDir);
+    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+
+    process.env.ACB_TEST_DELAY_MS = '1800';
+    delete process.env.ACB_TEST_PID_FILE;
+    const result = await registration.runProtectedRegistration({
+      mode: 'register',
+      installDir: installDir,
+      browser: 'chrome',
+      extensionId: 'abcdefghijklmnop',
+      hostPath: exe,
+      manifest: registration.buildManifest({ browser: 'chrome', extensionId: 'abcdefghijklmnop', hostPath: exe }),
+      expectedLauncherDigest: registration.launcherDigest()
+    }, 700);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), true);
+  } finally {
+    if (originalDelay === undefined) delete process.env.ACB_TEST_DELAY_MS;
+    else process.env.ACB_TEST_DELAY_MS = originalDelay;
+    if (originalPidFile === undefined) delete process.env.ACB_TEST_PID_FILE;
+    else process.env.ACB_TEST_PID_FILE = originalPidFile;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('killing the holder between install and profile writes leaves no profile manifest', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-holder-between-writes-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  const profileDir = path.join(root, 'profile');
+  const pidFile = path.join(root, 'holder.pid');
+  const args = ['--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir];
+  const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    const exe = registration.launcherPath(installDir);
+    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+
+    const child = spawn(process.execPath, [cli].concat(args), {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { ACB_TEST_DELAY_BETWEEN_WRITES_MS: '2000', ACB_TEST_PID_FILE_BETWEEN_WRITES: pidFile }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.once('close', (code) => resolve(code)));
+    await waitFor(pidFile, 5000);
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-firefox.json')), true);
+    assert.equal(fs.existsSync(profileManifest), false);
+    process.kill(Number(fs.readFileSync(pidFile, 'utf8')));
+    const code = await exited;
+    assert.notEqual(code, 0);
+    assert.equal(JSON.parse(stderr).error.code, 'LOCK_HOLDER_FAILED');
+    assert.equal(stdout.trim(), '');
+    assert.equal(fs.existsSync(profileManifest), false);
+
+    const lock = await registration.acquireInstallLock(installDir, 10000);
+    try {
+      assert.ok(lock.kind === 'windows-mutex' || lock.kind === 'posix-flock');
+    } finally {
+      await registration.releaseInstallLock(lock);
+    }
+
+    const retryEnv = Object.assign({}, process.env);
+    delete retryEnv.ACB_TEST_DELAY_BETWEEN_WRITES_MS;
+    delete retryEnv.ACB_TEST_PID_FILE_BETWEEN_WRITES;
+    const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(fs.existsSync(profileManifest), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
