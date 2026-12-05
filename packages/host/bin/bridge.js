@@ -83,6 +83,17 @@ async function main() {
     return;
   }
 
+  if (command === 'discover') {
+    const query = new URLSearchParams();
+    if (flags.force === true) query.set('force', 'true');
+    if (flags.interactive === true) query.set('interactive', 'true');
+    const suffix = query.toString() ? '?' + query.toString() : '';
+    const result = await call(config, 'GET', '/v1/discover' + suffix, undefined, flags);
+    console.log(JSON.stringify(result, null, 2));
+    if (result.ok === false) process.exitCode = 1;
+    return;
+  }
+
   if (command === 'status') {
     const result = await call(config, 'GET', '/v1/status', undefined, flags);
     console.log(JSON.stringify(result, null, 2));
@@ -90,7 +101,7 @@ async function main() {
     return;
   }
 
-  throw new Error('Unknown command. Use init, serve, export, fetch or status.');
+  throw new Error('Unknown command. Use init, serve, discover, export, fetch or status.');
 }
 
 main().catch((error) => {

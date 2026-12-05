@@ -46,6 +46,11 @@ function createHarness(options) {
       get(details) {
         cookieCalls.push(details);
         return Promise.resolve(input.cookie || null);
+      },
+      getAll(details) {
+        cookieCalls.push(details);
+        const list = typeof input.getAll === 'function' ? input.getAll(details) : (input.cookies || []);
+        return Promise.resolve(list);
       }
     }
   };
@@ -130,6 +135,67 @@ test('a protected export returns a warning and never reads the cookie', async ()
   assert.equal(response.data, null);
   assert.equal(response.warning.code, 'PROTECTED_DOMAIN');
   assert.equal(harness.cookieCalls.length, 0);
+});
+
+test('discovery reports names, counts and expiry state without cookie values', async () => {
+  const harness = createHarness({
+    allowlist: ['example.test'],
+    cookies: [
+      { name: 'sid', domain: '.example.test', path: '/', value: 'SECRET-A', expirationDate: 1893456000 },
+      { name: 'theme', domain: 'example.test', path: '/', value: 'SECRET-B' },
+      { name: 'sid', domain: '.example.test', path: '/', value: 'SECRET-A', expirationDate: 1893456000 }
+    ]
+  });
+  await harness.dispatch({ type: core.MESSAGE.DISCOVER, requestId: 'd1' });
+  const response = harness.last();
+  assert.equal(response.ok, true);
+  assert.equal(response.data.domains.length, 1);
+  const entry = response.data.domains[0];
+  assert.equal(entry.domain, 'example.test');
+  assert.equal(entry.protected, false);
+  assert.deepEqual(Array.from(entry.cookieNames), ['sid', 'theme']);
+  assert.equal(entry.hasCookies, true);
+  assert.equal(entry.cookieCount, 2);
+  assert.equal(entry.sessionCookieCount, 1);
+  assert.equal(entry.persistentCookieCount, 1);
+  assert.equal(entry.earliestExpirationDate, 1893456000);
+  assert.equal(JSON.stringify(response).includes('SECRET'), false);
+  assert.deepEqual(Array.from(harness.cookieCalls, (call) => call.url), ['https://example.test/', 'http://example.test/']);
+});
+
+test('discovery with an empty allowlist returns no domains and reads no cookies', async () => {
+  const harness = createHarness();
+  await harness.dispatch({ type: core.MESSAGE.DISCOVER, requestId: 'd2' });
+  assert.deepEqual(Array.from(harness.last().data.domains), []);
+  assert.equal(harness.cookieCalls.length, 0);
+});
+
+test('discovery redacts protected domain names by default', async () => {
+  const harness = createHarness({
+    allowlist: ['google.com'],
+    cookies: [{ name: 'SID', domain: '.google.com', path: '/', value: 'SECRET', expirationDate: 1893456000 }]
+  });
+  await harness.dispatch({ type: core.MESSAGE.DISCOVER, requestId: 'd3' });
+  const entry = harness.last().data.domains[0];
+  assert.equal(entry.protected, true);
+  assert.equal(entry.hasCookies, true);
+  assert.equal(entry.cookieCount, 1);
+  assert.equal('cookieNames' in entry, false);
+  assert.equal(entry.warning.code, 'PROTECTED_DOMAIN');
+  assert.equal(JSON.stringify(harness.last()).includes('SECRET'), false);
+});
+
+test('interactive force includes protected names in discovery with a warning', async () => {
+  const harness = createHarness({
+    allowlist: ['google.com'],
+    cookies: [{ name: 'SID', domain: '.google.com', path: '/', value: 'SECRET' }]
+  });
+  await harness.dispatch({ type: core.MESSAGE.DISCOVER, requestId: 'd4', force: true, interactive: true });
+  const entry = harness.last().data.domains[0];
+  assert.equal(entry.protected, true);
+  assert.deepEqual(Array.from(entry.cookieNames), ['SID']);
+  assert.equal(entry.warning.code, 'PROTECTED_FORCE');
+  assert.equal(JSON.stringify(harness.last()).includes('SECRET'), false);
 });
 
 test('browser-mediated fetch returns status, headers and body without cookie values', async () => {

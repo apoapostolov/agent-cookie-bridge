@@ -28,13 +28,16 @@ test('all three packaged artifacts exist and are non-empty', () => {
   }
 });
 
-test('each artifact declares the two operations', () => {
+test('each artifact declares the three operations', () => {
+  assert.match(texts.skill, /Discovery/);
   assert.match(texts.skill, /Named export/);
   assert.match(texts.skill, /Browser-mediated fetch/);
 
+  assert.match(texts.pi, /name: "acb_discover"/);
   assert.match(texts.pi, /name: "acb_export"/);
   assert.match(texts.pi, /name: "acb_fetch"/);
 
+  assert.match(texts.server, /"acb_discover"/);
   assert.match(texts.server, /"acb_export"/);
   assert.match(texts.server, /"acb_fetch"/);
   assert.match(texts.mcpJson, /agent-cookie-bridge/);
@@ -47,6 +50,7 @@ test('each artifact declares the two operations', () => {
 test('both code artifacts call the local host endpoints', () => {
   for (const key of ['pi', 'server']) {
     assert.match(texts[key], /127\.0\.0\.1/);
+    assert.match(texts[key], /\/v1\/discover/);
     assert.match(texts[key], /\/v1\/export/);
     assert.match(texts[key], /\/v1\/fetch/);
   }

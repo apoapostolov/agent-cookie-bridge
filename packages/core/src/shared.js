@@ -7,6 +7,7 @@
   const MESSAGE = {
     PING: 'PING',
     CONFIG: 'CONFIG',
+    DISCOVER: 'DISCOVER',
     EXPORT_COOKIE: 'EXPORT_COOKIE',
     FETCH: 'FETCH',
     RESPONSE: 'RESPONSE'
@@ -132,6 +133,113 @@
     };
   }
 
+  function evaluateDiscovery(options) {
+    const input = options || {};
+    const domain = normalizeDomain(input.domain);
+    const allowlist = Array.isArray(input.allowlist) ? input.allowlist : [];
+    const protectedDomains = Array.isArray(input.protectedDomains) ? input.protectedDomains : DEFAULT_PROTECTED_DOMAINS;
+    const force = input.force === true;
+    const interactive = input.interactive === true;
+    const base = { domain, forceUsed: force };
+
+    if (!domain) return Object.assign(base, { decision: 'deny', reason: 'INVALID_REQUEST' });
+    if (!allowlist.some((baseDomain) => matchesDomain(domain, baseDomain))) {
+      return Object.assign(base, { decision: 'deny', reason: 'DOMAIN_NOT_ALLOWED' });
+    }
+    if (isProtectedDomain(domain, protectedDomains)) {
+      if (force && interactive) {
+        return Object.assign(base, {
+          decision: 'allow',
+          reason: 'FORCED_PROTECTED_DOMAIN',
+          protectedDomain: true,
+          warning: {
+            code: 'PROTECTED_FORCE',
+            message: 'Protected domain discovered with force. The event was written to the audit log.'
+          }
+        });
+      }
+      if (force) {
+        return Object.assign(base, {
+          decision: 'deny',
+          reason: 'FORCE_REQUIRES_INTERACTIVE',
+          protectedDomain: true,
+          warning: {
+            code: 'UNATTENDED_FORCE_REFUSED',
+            message: 'Protected domains are excluded from unattended pulls. Force is interactive only.'
+          }
+        });
+      }
+      return Object.assign(base, {
+        decision: 'protected',
+        reason: 'PROTECTED_DOMAIN',
+        protectedDomain: true,
+        warning: {
+          code: 'PROTECTED_DOMAIN',
+          message: 'No cookie names or values are returned for a protected domain. Use the browser-mediated fetch path for protected sessions.'
+        }
+      });
+    }
+    return Object.assign(base, { decision: 'allow', reason: 'ALLOWLISTED', protectedDomain: false });
+  }
+
+  function shapeDiscovery(domain, cookies, options) {
+    const input = options || {};
+    const list = Array.isArray(cookies) ? cookies : [];
+    const names = [];
+    const expirations = [];
+    let sessionCookies = 0;
+    list.forEach((cookie) => {
+      const source = cookie || {};
+      if (typeof source.name === 'string' && source.name && names.indexOf(source.name) === -1) names.push(source.name);
+      if (typeof source.expirationDate === 'number' && Number.isFinite(source.expirationDate)) expirations.push(source.expirationDate);
+      else sessionCookies += 1;
+    });
+    names.sort();
+    const shaped = {
+      domain: normalizeDomain(domain),
+      protected: input.protectedDomain === true,
+      hasCookies: list.length > 0,
+      cookieCount: list.length,
+      sessionCookieCount: sessionCookies,
+      persistentCookieCount: list.length - sessionCookies,
+      earliestExpirationDate: expirations.length ? Math.min.apply(null, expirations) : null
+    };
+    if (input.includeNames === true) shaped.cookieNames = names;
+    return shaped;
+  }
+
+  const DISCOVERY_FIELDS = [
+    'domain',
+    'protected',
+    'hasCookies',
+    'cookieCount',
+    'sessionCookieCount',
+    'persistentCookieCount',
+    'earliestExpirationDate'
+  ];
+
+  function sanitizeDiscovery(data, options) {
+    const entries = data && Array.isArray(data.domains) ? data.domains : [];
+    const includeProtectedNames = Boolean(options && options.includeProtectedNames);
+    return {
+      domains: entries.map((entry) => {
+        const source = entry || {};
+        const shaped = {};
+        DISCOVERY_FIELDS.forEach((field) => { shaped[field] = source[field]; });
+        if (Array.isArray(source.cookieNames) && (!shaped.protected || includeProtectedNames)) {
+          shaped.cookieNames = source.cookieNames.filter((name) => typeof name === 'string');
+        }
+        if (source.warning && typeof source.warning === 'object') {
+          shaped.warning = { code: String(source.warning.code || ''), message: String(source.warning.message || '') };
+        }
+        if (source.error && typeof source.error === 'object') {
+          shaped.error = { code: String(source.error.code || ''), message: String(source.error.message || '') };
+        }
+        return shaped;
+      })
+    };
+  }
+
   function shapeCookie(cookie, includeValue) {
     const source = cookie || {};
     const shaped = {
@@ -225,6 +333,9 @@
     isProtectedDomain,
     evaluateExport,
     evaluateFetch,
+    evaluateDiscovery,
+    shapeDiscovery,
+    sanitizeDiscovery,
     shapeCookie,
     formatAudit,
     encodeMessage,

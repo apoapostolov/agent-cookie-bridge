@@ -2,9 +2,10 @@
 """Dependency-free MCP stdio server for the local Agent Cookie Bridge host.
 
 Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout with only the Python
-standard library. It exposes two tools: one named cookie export and one
-browser-mediated fetch. Both call the host at http://127.0.0.1:<port> using the
-bearer token and X-Caller name from ~/.agent-cookie-bridge/config.json.
+standard library. It exposes three tools: discovery without cookie values, one
+named cookie export and one browser-mediated fetch. All call the host at
+http://127.0.0.1:<port> using the bearer token and X-Caller name from
+~/.agent-cookie-bridge/config.json.
 
 This server never opens the browser's on-disk cookie jar and never prints or
 stores a cookie value. Host responses pass back to the caller as tool results.
@@ -79,16 +80,26 @@ def domain_allowed(entries: Any, host: str) -> bool:
     return False
 
 
-def _post(config: Dict[str, Any], caller: str, path: str, payload: Dict[str, Any]) -> Any:
+def _request(
+    config: Dict[str, Any],
+    caller: str,
+    path: str,
+    payload: Dict[str, Any] | None = None,
+    method: str = "POST",
+) -> Any:
+    headers = {
+        "Authorization": "Bearer " + str(config["token"]),
+        "X-Caller": caller,
+    }
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         f"http://127.0.0.1:{config['port']}{path}",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + str(config["token"]),
-            "X-Caller": caller,
-        },
-        method="POST",
+        data=data,
+        headers=headers,
+        method=method,
     )
     try:
         # The default opener honours HTTP proxy settings, which could carry the
@@ -133,7 +144,19 @@ def acb_export(args: Dict[str, Any]) -> Any:
             return {"ok": False, "error": {"code": "UNATTENDED_FORCE_REFUSED", "message": "Force is interactive only. Set ACB_CALLER to an interactive caller. Cron and unattended callers must never force."}}
         payload["force"] = True
         payload["interactive"] = True
-    return _post(config, caller, "/v1/export", payload)
+    return _request(config, caller, "/v1/export", payload)
+
+
+def acb_discover(args: Dict[str, Any]) -> Any:
+    try:
+        config = load_config()
+    except BridgeError as exc:
+        return {"ok": False, "error": {"code": "CONFIG_ERROR", "message": str(exc)}}
+    caller, interactive = resolve_caller(config)
+    if args.get("force") is True and not interactive:
+        return {"ok": False, "error": {"code": "UNATTENDED_FORCE_REFUSED", "message": "Force is interactive only. Set ACB_CALLER to an interactive caller. Cron and unattended callers must never force."}}
+    path = "/v1/discover?force=true&interactive=true" if args.get("force") is True else "/v1/discover"
+    return _request(config, caller, path, None, "GET")
 
 
 def acb_fetch(args: Dict[str, Any]) -> Any:
@@ -155,15 +178,22 @@ def acb_fetch(args: Dict[str, Any]) -> Any:
         payload["headers"] = args["headers"]
     if args.get("body") is not None:
         payload["body"] = args["body"]
-    return _post(config, caller, "/v1/fetch", payload)
+    return _request(config, caller, "/v1/fetch", payload)
 
 
+DISCOVER_DESCRIPTION = (
+    "List allowlisted domains with whether cookies exist, cookie count, distinct cookie names and "
+    "session or expiry state through the local Agent Cookie Bridge host. No cookie values are returned, "
+    "and an empty allowlist returns an empty list. Protected domains are reported as protected with no "
+    "cookie names or values unless force is used by an explicit interactive caller. Forced discovery "
+    "writes an audit entry. Cron and unattended callers must never force."
+)
 EXPORT_DESCRIPTION = (
     "Read one named cookie for one allowlisted domain through the local Agent Cookie Bridge host. "
     "Cookies are credentials: never print, log or store a returned value outside the tool result. "
     "Protected domains are refused with a warning and no value. "
     "No value returned for a protected domain. Use the browser-mediated fetch path for protected sessions. "
-    "There is no bulk dump and no all-cookies call. "
+    "Cookie values are never listed in bulk; use acb_discover for names and state only. "
     "Force is interactive only, writes an audit entry, and needs an explicit ACB_CALLER that is not "
     "an unattended caller. Cron and unattended callers must never force."
 )
@@ -171,13 +201,24 @@ FETCH_DESCRIPTION = (
     "Perform one browser-mediated fetch through the local Agent Cookie Bridge host. The signed-in browser "
     "sends the request with its own cookies and applies any Set-Cookie response in the profile; the caller "
     "receives status, headers and body. Cookies are credentials and are never read by this server. "
-    "Protected domains are handled by the browser over HTTPS. There is no bulk dump and no all-cookies call. "
+    "Protected domains are handled by the browser over HTTPS. Cookie values are never listed in bulk; "
+    "acb_discover handles names and state. "
     "Redirects are followed by the browser, so the allowlist is checked on the URL you pass and not on "
     "redirect targets. Send dependent state-changing fetches one at a time and check their effects before "
     "retrying."
 )
 
 TOOLS = {
+    "acb_discover": (
+        acb_discover,
+        {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "description": "Interactive override for protected domain names. Writes an audit entry. Needs an explicit interactive ACB_CALLER and is refused for cron and unattended callers."},
+            },
+        },
+        DISCOVER_DESCRIPTION,
+    ),
     "acb_export": (
         acb_export,
         {
