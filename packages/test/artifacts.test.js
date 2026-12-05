@@ -85,6 +85,27 @@ test('config is read from disk, not pasted into chat', () => {
   }
 });
 
+test('force needs an explicit interactive caller in both adapters', () => {
+  assert.match(texts.pi, /interactive: !config\.unattendedCallers\.includes\(requested\)/);
+  assert.match(texts.pi, /return \{ name: fallback, interactive: false \}/);
+  assert.match(texts.server, /return requested, requested not in config\["unattendedCallers"\]/);
+  assert.match(texts.server, /return fallback, False/);
+  for (const key of ['pi', 'server']) {
+    assert.match(texts[key], /UNATTENDED_FORCE_REFUSED/);
+    assert.match(texts[key], /ACB_CALLER/);
+  }
+});
+
+test('host calls bypass proxies and use host defaults', () => {
+  assert.match(texts.server, /ProxyHandler\(\{\}\)/);
+  assert.match(texts.server, /reconfigure\(encoding="utf-8"\)/);
+  assert.match(texts.server, /content\["isError"\] = True/);
+  for (const key of ['pi', 'server']) {
+    assert.match(texts[key], /17321/);
+    assert.match(texts[key], /HOST_TIMEOUT/);
+  }
+});
+
 test('plugin manifests use the agent-plugins 1.0.0 schemas', () => {
   assert.equal(JSON.parse(texts.pluginJson).$schema, 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json');
   assert.equal(JSON.parse(texts.mcpJson).$schema, 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json');

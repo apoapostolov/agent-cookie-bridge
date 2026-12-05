@@ -10,11 +10,24 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const HOME = process.env.ACB_HOME || join(homedir(), ".agent-cookie-bridge");
+const HOME = resolve(process.env.ACB_HOME || join(homedir(), ".agent-cookie-bridge"));
 const CONFIG_PATH = join(HOME, "config.json");
 const SETUP = "node packages/host/bin/bridge.js init, then node packages/host/bin/bridge.js serve";
+const DEFAULT_PORT = 17321;
+const DEFAULT_FETCH_DOMAINS = [
+  "google.com",
+  "youtube.com",
+  "googleusercontent.com",
+  "gstatic.com",
+  "googleapis.com",
+  "cloudflare.com",
+  "akamai.com",
+  "auth0.com",
+  "okta.com"
+];
+const CLIENT_TIMEOUT_MS = 20000;
 
 interface BridgeConfig {
   token: string;
@@ -23,6 +36,11 @@ interface BridgeConfig {
   unattendedCallers: string[];
   allowlist: string[];
   fetchAllowlist: string[];
+}
+
+interface Caller {
+  name: string;
+  interactive: boolean;
 }
 
 function textResult(obj: unknown) {
@@ -39,25 +57,30 @@ function loadConfig(): BridgeConfig {
     throw new Error(`Missing local host config. Run: ${SETUP}`);
   }
   const token = parsed && parsed.token;
-  const port = Number(parsed && parsed.port);
+  const port = parsed && parsed.port === undefined ? DEFAULT_PORT : Number(parsed && parsed.port);
   if (!token || typeof token !== "string" || !Number.isInteger(port) || port <= 0) {
     throw new Error(`Incomplete local host config. Run: ${SETUP}`);
   }
   return {
     token,
     port,
-    callers: Array.isArray(parsed.callers) ? parsed.callers.map(String) : [],
-    unattendedCallers: Array.isArray(parsed.unattendedCallers) ? parsed.unattendedCallers.map(String) : [],
+    callers: Array.isArray(parsed.callers) ? parsed.callers.map(String) : ["cli", "cron"],
+    unattendedCallers: Array.isArray(parsed.unattendedCallers) ? parsed.unattendedCallers.map(String) : ["cron"],
     allowlist: Array.isArray(parsed.allowlist) ? parsed.allowlist.map(String) : [],
-    fetchAllowlist: Array.isArray(parsed.fetchAllowlist) ? parsed.fetchAllowlist.map(String) : [],
+    fetchAllowlist: Array.isArray(parsed.fetchAllowlist)
+      ? parsed.fetchAllowlist.map(String)
+      : DEFAULT_FETCH_DOMAINS.slice()
   };
 }
 
-function selectCaller(config: BridgeConfig): string {
+function resolveCaller(config: BridgeConfig): Caller {
   const pool = config.callers.length ? config.callers : ["cli"];
   const requested = (process.env.ACB_CALLER || "").trim();
-  if (requested && pool.includes(requested)) return requested;
-  return pool.find((name) => !config.unattendedCallers.includes(name)) || pool[0];
+  if (requested && pool.includes(requested)) {
+    return { name: requested, interactive: !config.unattendedCallers.includes(requested) };
+  }
+  const fallback = pool.find((name) => !config.unattendedCallers.includes(name)) || pool[0];
+  return { name: fallback, interactive: false };
 }
 
 function domainAllowed(list: string[], host: string): boolean {
@@ -70,12 +93,12 @@ function domainAllowed(list: string[], host: string): boolean {
 
 async function callHost(
   config: BridgeConfig,
-  caller: string,
+  caller: Caller,
   path: string,
   payload: Record<string, unknown>,
-  signal?: AbortSignal,
+  signal?: AbortSignal
 ): Promise<unknown> {
-  const timeout = AbortSignal.timeout(10000);
+  const timeout = AbortSignal.timeout(CLIENT_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response: Response;
   try {
@@ -84,18 +107,27 @@ async function callHost(
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.token}`,
-        "X-Caller": caller,
+        "X-Caller": caller.name
       },
       body: JSON.stringify(payload),
-      signal: combined,
+      signal: combined
     });
   } catch (error) {
+    if (timeout.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "HOST_TIMEOUT",
+          message: `Local host did not answer within ${CLIENT_TIMEOUT_MS / 1000}s. Check the browser extension. Run: ${SETUP}`
+        }
+      };
+    }
     return {
       ok: false,
       error: {
         code: "HOST_UNAVAILABLE",
-        message: `Local host is not reachable. Run: ${SETUP} (${String(error)})`,
-      },
+        message: `Local host is not reachable. Run: ${SETUP} (${String(error)})`
+      }
     };
   }
   const body = await response.text();
@@ -111,33 +143,33 @@ export default function (pi: ExtensionAPI): void {
     name: "acb_export",
     label: "Agent Cookie Bridge export",
     description:
-      "Read one named cookie for one allowlisted domain through the local Agent Cookie Bridge host. Cookies are credentials: treat a returned value as a secret and never write it to a file or log. Protected domains are refused with a warning and no value; use acb_fetch for those sessions. There is no bulk dump and no all-cookies call. Force is interactive only and writes an audit entry; cron and unattended callers must never force.",
+      "Read one named cookie for one allowlisted domain through the local Agent Cookie Bridge host. Cookies are credentials: treat a returned value as a secret and never write it to a file or log. Protected domains are refused with a warning and no value; use acb_fetch for those sessions. There is no bulk dump and no all-cookies call. Force is interactive only and writes an audit entry. It needs an explicit caller set with ACB_CALLER that is not an unattended caller; cron and unattended callers must never force.",
     promptSnippet:
       "Use acb_export for one named cookie on an allowlisted domain. Cookies are credentials, protected domains are refused, and no bulk dump exists.",
     parameters: Type.Object({
       domain: Type.String({
-        description: "One allowlisted domain or host. No wildcards and no lists.",
+        description: "One allowlisted domain or host. No wildcards and no lists."
       }),
       name: Type.String({
-        description: "One cookie name for that domain. This tool reads exactly one cookie.",
+        description: "One cookie name for that domain. This tool reads exactly one cookie."
       }),
       force: Type.Optional(
         Type.Boolean({
           description:
-            "Interactive override for a protected domain. Writes an audit entry. Refused for cron and unattended callers. Leave unset by default.",
-        }),
-      ),
+            "Interactive override for a protected domain. Writes an audit entry. Needs an explicit interactive ACB_CALLER and is refused for cron and unattended callers. Leave unset by default."
+        })
+      )
     }),
     async execute(_id, params, signal) {
       try {
         const config = loadConfig();
-        const caller = selectCaller(config);
+        const caller = resolveCaller(config);
         const domain = (params.domain || "").trim();
         const name = (params.name || "").trim();
         if (!domain || !name) {
           return textResult({
             ok: false,
-            error: { code: "INVALID_REQUEST", message: "One domain and one cookie name are required. There is no bulk dump." },
+            error: { code: "INVALID_REQUEST", message: "One domain and one cookie name are required. There is no bulk dump." }
           });
         }
         if (!domainAllowed(config.allowlist, domain)) {
@@ -145,10 +177,13 @@ export default function (pi: ExtensionAPI): void {
         }
         const payload: Record<string, unknown> = { domain, name };
         if (params.force === true) {
-          if (config.unattendedCallers.includes(caller)) {
+          if (!caller.interactive) {
             return textResult({
               ok: false,
-              error: { code: "UNATTENDED_FORCE_REFUSED", message: "Force is interactive only. Cron and unattended callers must never force." },
+              error: {
+                code: "UNATTENDED_FORCE_REFUSED",
+                message: "Force is interactive only. Set ACB_CALLER to an interactive caller. Cron and unattended callers must never force."
+              }
             });
           }
           payload.force = true;
@@ -158,28 +193,28 @@ export default function (pi: ExtensionAPI): void {
       } catch (error) {
         return textResult({ ok: false, error: { code: "CONFIG_ERROR", message: String((error as Error).message || error) } });
       }
-    },
+    }
   });
 
   pi.registerTool({
     name: "acb_fetch",
     label: "Agent Cookie Bridge fetch",
     description:
-      "Perform one browser-mediated fetch through the local Agent Cookie Bridge host. The signed-in browser sends the request with its own cookies and applies any Set-Cookie response in the profile; the agent receives status, headers and body. Cookies are credentials: no cookie value is read by this tool or written to a file or log. Protected sessions are handled by the browser over HTTPS. There is no bulk dump and no all-cookies call.",
+      "Perform one browser-mediated fetch through the local Agent Cookie Bridge host. The signed-in browser sends the request with its own cookies and applies any Set-Cookie response in the profile; the agent receives status, headers and body. Cookies are credentials: no cookie value is read by this tool or written to a file or log. Protected sessions are handled by the browser over HTTPS. There is no bulk dump and no all-cookies call. Redirects are followed by the browser, so the allowlist is checked on the URL you pass and not on redirect targets. Send dependent state-changing fetches one at a time and check their effects before retrying.",
     promptSnippet:
       "Use acb_fetch for protected sessions. The browser sends the request with its own cookies, and no cookie value leaves the browser.",
     parameters: Type.Object({
       url: Type.String({ description: "One allowlisted absolute http or https URL." }),
       method: Type.Optional(Type.String({ description: "HTTP method. Defaults to GET." })),
       headers: Type.Optional(
-        Type.Record(Type.String(), Type.String(), { description: "Extra request headers for this one fetch." }),
+        Type.Record(Type.String(), Type.String(), { description: "Extra request headers for this one fetch." })
       ),
-      body: Type.Optional(Type.String({ description: "Request body for this one fetch." })),
+      body: Type.Optional(Type.String({ description: "Request body for this one fetch." }))
     }),
     async execute(_id, params, signal) {
       try {
         const config = loadConfig();
-        const caller = selectCaller(config);
+        const caller = resolveCaller(config);
         let host: string;
         try {
           host = new URL(params.url).hostname;
@@ -197,6 +232,6 @@ export default function (pi: ExtensionAPI): void {
       } catch (error) {
         return textResult({ ok: false, error: { code: "CONFIG_ERROR", message: String((error as Error).message || error) } });
       }
-    },
+    }
   });
 }
