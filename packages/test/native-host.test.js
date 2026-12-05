@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const core = require('@agent-cookie-bridge/core');
@@ -111,7 +111,8 @@ test('native messaging manifests carry the correct origin keys', () => {
   const firefox = registration.buildManifest({ browser: 'firefox', hostPath: 'C:/native-host.exe' });
   assert.deepEqual(firefox.allowed_extensions, ['bridge@agent-cookie-bridge.local']);
   assert.equal(firefox.allowed_origins, undefined);
-  assert.equal(registration.registryKey('chrome').endsWith(core.NATIVE_HOST_NAME), true);
+  assert.equal(registration.registryKey('chrome'), 'HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.agent_cookie_bridge');
+  assert.equal(registration.registryKey('firefox'), 'HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\com.agent_cookie_bridge');
 });
 
 test('Chrome and Firefox use separate manifest files in one install directory', () => {
@@ -138,10 +139,68 @@ test('Chrome and Firefox use separate manifest files in one install directory', 
     assert.match(script, /native-host-chrome\.json/);
     assert.match(script, /native-host-firefox\.json/);
     assert.match(script, /native-host-launch\.rs/);
-    assert.match(script, /native-host\.exe/);
-    assert.match(script, /rustc/);
+    assert.match(script, /native-host-v1-/);
+    assert.match(script, /native-host-launch\.cfg/);
     assert.match(script, /HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\/);
+    assert.doesNotMatch(script, /native-host\.cmd/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test('the Node registration CLI defaults Firefox to the versioned launcher EXE', () => {
+  const installDir = path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
+  const expected = registration.launcherPath(installDir);
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const output = JSON.parse(execFileSync(process.execPath, [cli, '--browser', 'firefox', '--dry-run'], { encoding: 'utf8' }));
+
+  assert.match(expected, /native-host-v1-[0-9a-f]{12}\.exe$/);
+  assert.equal(output.manifest.path, expected);
+  assert.equal(output.registryKey, registration.registryKey('firefox'));
+  assert.deepEqual(output.registryKeys, {
+    chrome: registration.registryKey('chrome'),
+    firefox: registration.registryKey('firefox')
+  });
+});
+
+test('the prebuilt launcher resolves node and host script from its sidecar', () => {
+  if (process.platform !== 'win32') return;
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-launch-'));
+  const source = path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe');
+  const installed = path.join(temp, 'native-host-v1-test.exe');
+  const stub = path.join(temp, 'stub.js');
+  const output = path.join(temp, 'args.txt');
+  try {
+    fs.copyFileSync(source, installed);
+    fs.writeFileSync(stub, "const fs=require('node:fs'); fs.writeFileSync(process.argv[2], process.argv.slice(3).join('|'));\n");
+    fs.writeFileSync(path.join(temp, 'native-host-launch.cfg'), ['node=' + process.execPath, 'hostScript=' + stub, ''].join('\r\n'));
+    const result = spawnSync(installed, [output, 'alpha', 'beta'], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'alpha|beta');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('the shipped launcher source and binary carry no machine paths', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'native-host-launch.rs'), 'utf8');
+  const binary = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe')).toString('latin1');
+  for (const needle of ['C:\\', 'C:/', 'git-public', 'Program Files', 'theap']) {
+    assert.equal(source.includes(needle), false, needle);
+    assert.equal(binary.includes(needle), false, needle);
+  }
+  assert.doesNotMatch(source, /env!/);
+  assert.match(source, /native-host-launch\.cfg/);
+});
+
+test('registration publishes the launcher under a lock with atomic file writes', () => {
+  const script = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'register-native-host.ps1'), 'utf8');
+  assert.match(script, /System\.Threading\.Mutex/);
+  assert.match(script, /WaitOne\(10000\)/);
+  assert.match(script, /\[System\.IO\.File\]::Replace/);
+  assert.match(script, /\[System\.IO\.File\]::Move/);
+  assert.match(script, /Get-LauncherHash/);
+  assert.match(script, /configText = 'node=' \+ \$nodePath/);
+  assert.match(script, /hostScript=' \+ \$hostScript/);
+  assert.doesNotMatch(script, /rustc/);
 });

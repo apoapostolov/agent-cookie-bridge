@@ -61,7 +61,7 @@ node packages/host/bin/bridge.js serve
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id>
 ```
 
-The script compiles `native-host-launch.rs` to `native-host.exe` and writes `native-host-chrome.json` under `%LOCALAPPDATA%\AgentCookieBridge`, then points the Chrome registry key for `com.agent_cookie_bridge` at that Chrome manifest. Use `-DryRun` first to see the exact paths.
+The script publishes the versioned prebuilt launcher under `%LOCALAPPDATA%\AgentCookieBridge`, writes a sidecar with the current Node and host-script paths, and writes `native-host-chrome.json` there too. The launcher reads the sidecar at runtime, so moving the checkout or Node only needs another registration. The Chrome registry key for `com.agent_cookie_bridge` points at that Chrome manifest. Use `-DryRun` first to see the exact paths.
 
 ### Firefox and Zen
 
@@ -72,18 +72,18 @@ The script compiles `native-host-launch.rs` to `native-host.exe` and writes `nat
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>"
 ```
 
-The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge` and copies it to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`. The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts` and omits `background.service_worker`, which Firefox does not support.
+The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge`, copies it to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`, and sets the Mozilla `NativeMessagingHosts` key for `com.agent_cookie_bridge`. The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts` and omits `background.service_worker`, which Firefox does not support.
 
 ### Register both browsers
 
-Register Chrome first, then Firefox. Each browser gets its own manifest, so the second command leaves the first registration intact, and both manifests use the same `native-host.exe` launcher.
+Register Chrome first, then Firefox. Each browser gets its own manifest, so the second command leaves the first registration intact, and both manifests use the same versioned launcher and runtime sidecar.
 
 ```bash
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id> -DryRun
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>" -DryRun
 ```
 
-Drop `-DryRun` to compile the launcher, write the manifests and profile copy, and set the Chrome and Mozilla registry keys.
+Drop `-DryRun` to publish the launcher, write the sidecar, manifests and profile copy, and set the Chrome and Mozilla registry keys. Installation does not need a Rust toolchain; `packages/host/scripts/native-host-launch.rs` is kept for reproducibility.
 
 ## Use
 

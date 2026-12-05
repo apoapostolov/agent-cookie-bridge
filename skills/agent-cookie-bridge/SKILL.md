@@ -63,7 +63,7 @@ powershell.exe -NoProfile -File C:/git-public/agent-cookie-bridge/packages/host/
 powershell.exe -NoProfile -File C:/git-public/agent-cookie-bridge/packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>"
 ```
 
-The script writes `native-host-chrome.json` and `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge` and one shared `native-host.cmd` wrapper. The Firefox manifest is copied to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`. Add `-DryRun` to print the exact paths before writing.
+The script publishes one versioned prebuilt EXE under `%LOCALAPPDATA%\AgentCookieBridge`, writes a sidecar with the current Node and host-script paths, and writes `native-host-chrome.json` and `native-host-firefox.json` there too. Both manifests use that EXE. The Firefox manifest is copied to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`, and the Mozilla registry key for `com.agent_cookie_bridge` points at the Firefox manifest. Add `-DryRun` to print the exact paths before writing.
 
 ## Transport
 

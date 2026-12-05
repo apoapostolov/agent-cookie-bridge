@@ -24,7 +24,7 @@ function parseArgs(argv) {
 const flags = parseArgs(process.argv);
 const browser = flags.browser;
 const installDir = flags['install-dir'] || path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
-const hostPath = flags['host-path'] || path.join(installDir, 'native-host.cmd');
+const hostPath = flags['host-path'] || registration.launcherPath(installDir);
 const manifest = registration.buildManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath });
 const manifestName = registration.manifestFileName(browser);
 const manifestPath = path.join(installDir, manifestName);
@@ -35,7 +35,11 @@ if (flags['dry-run'] === true) {
     manifestFileName: manifestName,
     manifestPath: manifestPath,
     manifest: manifest,
-    registryKey: browser === 'chrome' ? registration.registryKey(browser) : null
+    registryKey: registration.registryKey(browser),
+    registryKeys: {
+      chrome: registration.registryKey('chrome'),
+      firefox: registration.registryKey('firefox')
+    }
   }, null, 2));
 } else if (flags['write-manifest'] === true) {
   const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
@@ -51,11 +55,15 @@ if (flags['dry-run'] === true) {
     ok: false,
     error: {
       code: 'CHROME_REGISTRY_REQUIRED',
-      message: 'Run the PowerShell registration script to set the Chrome registry key.'
+      message: 'Run the PowerShell registration script to set the native messaging registry keys.'
     },
     manifestFileName: manifestName,
     manifestPath: manifestPath,
     manifest: manifest,
-    registryKey: registration.registryKey(browser)
+    registryKey: registration.registryKey(browser),
+    registryKeys: {
+      chrome: registration.registryKey('chrome'),
+      firefox: registration.registryKey('firefox')
+    }
   }, null, 2));
 }

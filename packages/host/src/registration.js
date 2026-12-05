@@ -1,6 +1,9 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
+
+const LAUNCHER_NAME = 'native-host-v1.exe';
 
 function buildManifest(options) {
   const input = options || {};
@@ -36,9 +39,16 @@ function writeManifest(options) {
   return { manifest: manifest, path: file };
 }
 
-function registryKey(browser) {
-  if (browser !== 'chrome') throw new Error('Only Chrome uses a native messaging registry key');
-  return 'HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
+function launcherPath(installDir) {
+  const template = path.join(__dirname, '..', 'bin', LAUNCHER_NAME);
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(template)).digest('hex').slice(0, 12);
+  return path.join(installDir, 'native-host-v1-' + digest + '.exe');
 }
 
-module.exports = { buildManifest, manifestFileName, writeManifest, registryKey };
+function registryKey(browser) {
+  if (browser === 'chrome') return 'HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
+  if (browser === 'firefox') return 'HKCU:\\Software\\Mozilla\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
+  throw new Error('Browser must be chrome or firefox');
+}
+
+module.exports = { buildManifest, manifestFileName, writeManifest, registryKey, launcherPath };
