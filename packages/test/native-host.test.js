@@ -246,7 +246,11 @@ test('registration publishes and commits runtime config inside the shared lock s
   assert.match(script, /WindowsIdentity\]::GetCurrent\(\)\.User\.Value/);
   assert.match(script, /if \(-not \$Lock\) \{ return \}/);
   assert.match(script, /function Remove-StaleLock/);
-  assert.match(script, /function Test-LiveLockOwner/);
+  assert.match(script, /function LockOwnerIsLive/);
+  assert.match(script, /function Test-ProcessExists/);
+  assert.match(script, /function Move-ToTrash/);
+  assert.match(script, /function Publish-CreateOnly/);
+  assert.match(script, /function New-LockMetadata/);
   assert.match(script, /function Get-ProcessStartMs/);
   assert.match(script, /\[System\.IO\.File\]::Replace/);
   assert.match(script, /\[System\.IO\.File\]::Move/);
@@ -345,17 +349,20 @@ test('a failed Firefox registration leaves the active launcher config unchanged'
   }
 });
 
-test('PowerShell registration recovers an abandoned install lock', () => {
+test('PowerShell registration recovers complete and partial abandoned install locks', () => {
   if (process.platform !== 'win32') return;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-register-stale-lock-'));
-  const installDir = path.join(root, 'AgentCookieBridge');
-  try {
-    writeLockFile(installDir, 99999999, 1, 'deadowner');
-    const run = runRegistrationHarness(root, 'profile');
-    assert.equal(run.result.status, 0, run.result.stderr + '\n' + run.trace.join('\n'));
-    assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+  for (const content of ['pid=99999999\nstarted=1\nowner=deadowner\n', 'pid=99999999\n']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-register-stale-lock-'));
+    const installDir = path.join(root, 'AgentCookieBridge');
+    try {
+      fs.mkdirSync(installDir, { recursive: true });
+      fs.writeFileSync(path.join(installDir, '.registration.lock'), content);
+      const run = runRegistrationHarness(root, 'profile');
+      assert.equal(run.result.status, 0, run.result.stderr + '\n' + run.trace.join('\n'));
+      assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -423,18 +430,40 @@ test('the Node manifest writers use the shared install lock', () => {
   }
 });
 
-test('an abandoned install lock from a dead PID is recoverable', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-stale-lock-'));
+test('abandoned install locks from dead PIDs are recoverable', () => {
+  for (const content of ['pid=4194303\nstarted=1\nowner=deadowner\n', 'pid=4194303\n']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-stale-lock-'));
+    try {
+      const installDir = path.join(root, 'install');
+      fs.mkdirSync(installDir, { recursive: true });
+      fs.writeFileSync(path.join(installDir, '.registration.lock'), content);
+      const lock = registration.acquireInstallLock(installDir, 1000);
+      const held = fs.readFileSync(path.join(installDir, '.registration.lock'), 'utf8');
+      assert.match(held, /^pid=|^started=/m);
+      assert.doesNotMatch(held, /deadowner/);
+      registration.releaseInstallLock(lock);
+      assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('two contenders recover the same stale lock without deleting a newer lock', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-lock-race-'));
   try {
     const installDir = path.join(root, 'install');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, '.registration.lock'), 'pid=4194303\nstarted=1\nowner=deadowner\n');
-    const lock = registration.acquireInstallLock(installDir, 1000);
-    const held = fs.readFileSync(path.join(installDir, '.registration.lock'), 'utf8');
-    assert.match(held, /^pid=|^started=/m);
-    assert.doesNotMatch(held, /deadowner/);
-    registration.releaseInstallLock(lock);
+    const helper = path.resolve(__dirname, 'fixtures', 'lock-contender.js');
+    const results = [path.join(root, 'one.json'), path.join(root, 'two.json')];
+    const children = results.map((result) => spawn(process.execPath, [helper, installDir, result], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    const exits = await Promise.all(children.map((child) => new Promise((resolve) => child.once('exit', (code) => resolve(code)))));
+    assert.deepEqual(exits, [0, 0]);
+    const claims = results.map((result) => JSON.parse(fs.readFileSync(result, 'utf8')));
+    assert.notEqual(claims[0].owner, claims[1].owner);
     assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
+    assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.claim-') || name.includes('.trash-') || name.includes('.tmp')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

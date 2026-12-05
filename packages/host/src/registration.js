@@ -119,15 +119,9 @@ function processExists(pid) {
   }
 }
 
-function readLockInfo(lockPath) {
-  let lines;
-  try {
-    lines = fs.readFileSync(lockPath, 'utf8').split(/\r?\n/);
-  } catch {
-    return null;
-  }
+function parseLockText(text) {
   const values = {};
-  for (const line of lines) {
+  for (const line of text.split(/\r?\n/)) {
     const separator = line.indexOf('=');
     if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
   }
@@ -135,6 +129,19 @@ function readLockInfo(lockPath) {
   const started = Number(values.started);
   if (!Number.isInteger(pid) || !Number.isInteger(started) || !values.owner) return null;
   return { pid: pid, started: started, owner: values.owner };
+}
+
+function readLockText(lockPath) {
+  try {
+    return fs.readFileSync(lockPath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function readLockInfo(lockPath) {
+  const text = readLockText(lockPath);
+  return text === null ? null : parseLockText(text);
 }
 
 function lockOwnerIsLive(info) {
@@ -145,22 +152,7 @@ function lockOwnerIsLive(info) {
   return started === info.started;
 }
 
-function removeStaleLock(lockPath) {
-  const info = readLockInfo(lockPath);
-  if (!info || lockOwnerIsLive(info)) return false;
-  const current = readLockInfo(lockPath);
-  if (!current || current.owner !== info.owner || current.pid !== info.pid || current.started !== info.started) return false;
-  try {
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function acquireInstallLock(installDir, timeoutMs = 10000) {
-  fs.mkdirSync(installDir, { recursive: true });
-  const lockPath = path.join(installDir, '.registration.lock');
+function buildLockMetadata() {
   const owner = crypto.randomBytes(16).toString('hex');
   const started = processStartMs(process.pid);
   if (started === null) {
@@ -168,27 +160,96 @@ function acquireInstallLock(installDir, timeoutMs = 10000) {
     error.code = 'REGISTRATION_LOCK_UNKNOWN';
     throw error;
   }
+  return { owner: owner, started: started, text: 'pid=' + process.pid + '\nstarted=' + started + '\nowner=' + owner + '\n' };
+}
+
+function publishCreateOnly(tempPath, destination) {
+  try {
+    fs.linkSync(tempPath, destination);
+    fs.unlinkSync(tempPath);
+    return true;
+  } catch (error) {
+    if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
+function publishMetadata(installDir, destination, metadata) {
+  const tempPath = path.join(installDir, '.registration-meta-' + crypto.randomBytes(8).toString('hex') + '.tmp');
+  fs.writeFileSync(tempPath, metadata.text);
+  return publishCreateOnly(tempPath, destination) ? metadata : null;
+}
+
+function moveToTrash(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  const trashPath = filePath + '.trash-' + crypto.randomBytes(8).toString('hex');
+  try {
+    fs.renameSync(filePath, trashPath);
+    fs.rmSync(trashPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeStaleLock(lockPath) {
+  const installDir = path.dirname(lockPath);
+  let observedText = readLockText(lockPath);
+  if (observedText === null) return false;
+  const info = parseLockText(observedText);
+  if (info !== null && lockOwnerIsLive(info)) return false;
+  const claimPath = lockPath + '.claim-' + (info ? info.owner : 'incomplete');
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const metadata = buildLockMetadata();
+    const claim = publishMetadata(installDir, claimPath, metadata);
+    if (!claim) {
+      const claimInfo = readLockInfo(claimPath);
+      if (claimInfo !== null && lockOwnerIsLive(claimInfo)) return false;
+      moveToTrash(claimPath);
+      continue;
+    }
+    try {
+      if (readLockText(lockPath) !== observedText) return false;
+      if (!moveToTrash(lockPath)) return false;
+      return true;
+    } finally {
+      moveToTrash(claimPath);
+    }
+  }
+  return false;
+}
+
+function acquireInstallLock(installDir, timeoutMs = 10000) {
+  fs.mkdirSync(installDir, { recursive: true });
+  const lockPath = path.join(installDir, '.registration.lock');
+  const metadata = buildLockMetadata();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        fs.writeSync(fd, 'pid=' + process.pid + '\nstarted=' + started + '\nowner=' + owner + '\n');
-      } catch (error) {
-        fs.closeSync(fd);
-        fs.rmSync(lockPath, { force: true });
-        throw error;
+    const published = publishMetadata(installDir, lockPath, metadata);
+    if (published) {
+      const fd = fs.openSync(lockPath, 'r+');
+      const bytes = Buffer.alloc(fs.fstatSync(fd).size);
+      fs.readSync(fd, bytes, 0, bytes.length, 0);
+      const publishedInfo = parseLockText(bytes.toString('utf8'));
+      if (publishedInfo && publishedInfo.owner === metadata.owner) {
+        return { fd: fd, path: lockPath, owner: metadata.owner };
       }
-      return { fd: fd, path: lockPath, owner: owner };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      fs.closeSync(fd);
+      removeOwnedLock(lockPath, metadata.owner);
+    } else {
       removeStaleLock(lockPath);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
   const error = new Error('another native host registration is still writing the install directory');
   error.code = 'REGISTRATION_LOCKED';
   throw error;
+}
+
+function removeOwnedLock(lockPath, owner) {
+  const info = readLockInfo(lockPath);
+  if (info && info.owner === owner) moveToTrash(lockPath);
 }
 
 function releaseInstallLock(lock) {
@@ -196,8 +257,7 @@ function releaseInstallLock(lock) {
   try {
     fs.closeSync(lock.fd);
   } finally {
-    const current = readLockInfo(lock.path);
-    if (current && current.owner === lock.owner) fs.rmSync(lock.path, { force: true });
+    removeOwnedLock(lock.path, lock.owner);
   }
 }
 

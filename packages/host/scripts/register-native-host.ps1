@@ -150,18 +150,12 @@ function Get-ProcessStartMs {
   }
 }
 
-function Get-LockInfo {
+function ConvertFrom-LockText {
   param(
-    [string]$Path
+    [string]$Text
   )
-  if (-not (Test-Path -LiteralPath $Path)) { return $null }
-  try {
-    $lines = [System.IO.File]::ReadAllLines($Path)
-  } catch {
-    return $null
-  }
   $values = @{}
-  foreach ($line in $lines) {
+  foreach ($line in $Text -split "`r?`n") {
     $separator = $line.IndexOf('=')
     if ($separator -gt 0) { $values[$line.Substring(0, $separator)] = $line.Substring($separator + 1) }
   }
@@ -173,29 +167,143 @@ function Get-LockInfo {
   return [pscustomobject]@{ Pid = $lockPid; Started = $started; Owner = $values['owner'] }
 }
 
-function Test-LiveLockOwner {
+function Get-LockText {
+  param(
+    [string]$Path
+  )
+  if (-not (Test-Path -LiteralPath $Path)) { return $null }
+  try {
+    return [System.IO.File]::ReadAllText($Path)
+  } catch {
+    return $null
+  }
+}
+
+function Get-LockInfo {
+  param(
+    [string]$Path
+  )
+  $text = Get-LockText -Path $Path
+  if ($null -eq $text) { return $null }
+  return ConvertFrom-LockText -Text $text
+}
+
+function Get-LockInfoFromStream {
+  param(
+    [System.IO.FileStream]$Stream
+  )
+  [int]$length = $Stream.Length
+  $bytes = New-Object byte[] $length
+  $Stream.Position = 0
+  $read = $Stream.Read($bytes, 0, $length)
+  return ConvertFrom-LockText -Text ([System.Text.Encoding]::UTF8.GetString($bytes, 0, $read))
+}
+
+function Test-ProcessExists {
+  param(
+    [int]$ProcessId
+  )
+  try {
+    Get-Process -Id $ProcessId -ErrorAction Stop | Out-Null
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function LockOwnerIsLive {
   param(
     [object]$Info
   )
+  if ($null -eq $Info) { return $true }
+  if (-not (Test-ProcessExists -ProcessId $Info.Pid)) { return $false }
   $actual = Get-ProcessStartMs -ProcessId $Info.Pid
-  if ($null -eq $actual) { return $false }
+  if ($null -eq $actual) { return $true }
   return $actual -eq $Info.Started
+}
+
+function New-LockMetadata {
+  param(
+    [string]$TempPath
+  )
+  $owner = [Guid]::NewGuid().ToString('N')
+  $started = Get-ProcessStartMs -ProcessId $PID
+  if ($null -eq $started) { throw 'cannot determine the registration process start time' }
+  $text = 'pid=' + $PID + [Environment]::NewLine + 'started=' + $started + [Environment]::NewLine + 'owner=' + $owner + [Environment]::NewLine
+  [System.IO.File]::WriteAllText($TempPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+  return [pscustomobject]@{ Owner = $owner; Text = $text }
+}
+
+function Publish-CreateOnly {
+  param(
+    [string]$TempPath,
+    [string]$Destination
+  )
+  try {
+    [System.IO.File]::Move($TempPath, $Destination)
+    return $true
+  } catch [System.IO.IOException] {
+    if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
+    return $false
+  } catch {
+    if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
+    throw
+  }
+}
+
+function Move-ToTrash {
+  param(
+    [string]$Path
+  )
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  $trash = $Path + '.trash-' + [Guid]::NewGuid().ToString('N')
+  try {
+    [System.IO.File]::Move($Path, $trash)
+    Remove-Item -LiteralPath $trash -Force
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Remove-OwnedLock {
+  param(
+    [string]$Path,
+    [string]$Owner
+  )
+  $info = Get-LockInfo -Path $Path
+  if ($info -and $info.Owner -eq $Owner) { return Move-ToTrash -Path $Path }
+  return $false
 }
 
 function Remove-StaleLock {
   param(
     [string]$Path
   )
-  $info = Get-LockInfo -Path $Path
-  if (-not $info -or (Test-LiveLockOwner -Info $info)) { return $false }
-  $current = Get-LockInfo -Path $Path
-  if (-not $current -or $current.Owner -ne $info.Owner -or $current.Pid -ne $info.Pid -or $current.Started -ne $info.Started) { return $false }
-  try {
-    Remove-Item -LiteralPath $Path -Force
-    return $true
-  } catch {
-    return $false
+  $directory = Split-Path -Parent $Path
+  $observed = Get-LockText -Path $Path
+  if ($null -eq $observed) { return $false }
+  $info = ConvertFrom-LockText -Text $observed
+  if ($null -ne $info -and (LockOwnerIsLive -Info $info)) { return $false }
+  $ownerKey = if ($info) { $info.Owner } else { 'incomplete' }
+  $claimPath = $Path + '.claim-' + $ownerKey
+  for ($attempt = 0; $attempt -lt 5; $attempt += 1) {
+    $temp = Join-Path $directory ('.registration-meta-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $claim = New-LockMetadata -TempPath $temp
+    if (-not (Publish-CreateOnly -TempPath $temp -Destination $claimPath)) {
+      $claimInfo = Get-LockInfo -Path $claimPath
+      if ($null -ne $claimInfo -and (LockOwnerIsLive -Info $claimInfo)) { return $false }
+      Move-ToTrash -Path $claimPath | Out-Null
+      continue
+    }
+    try {
+      if ((Get-LockText -Path $Path) -cne $observed) { return $false }
+      return Move-ToTrash -Path $Path
+    } finally {
+      Move-ToTrash -Path $claimPath | Out-Null
+    }
   }
+  return $false
 }
 
 function Acquire-InstallLock {
@@ -203,26 +311,28 @@ function Acquire-InstallLock {
     [string]$Path,
     [int]$TimeoutMs = 10000
   )
+  $directory = Split-Path -Parent $Path
   $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
   while ([DateTime]::UtcNow -lt $deadline) {
-    try {
-      $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-      $owner = [Guid]::NewGuid().ToString('N')
-      $started = Get-ProcessStartMs -ProcessId $PID
-      if ($null -eq $started) {
-        $stream.Dispose()
-        Remove-Item -LiteralPath $Path -Force
-        throw 'cannot determine the registration process start time'
+    $temp = Join-Path $directory ('.registration-meta-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $metadata = New-LockMetadata -TempPath $temp
+    if (Publish-CreateOnly -TempPath $temp -Destination $Path) {
+      $stream = $null
+      try {
+        $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $published = Get-LockInfoFromStream -Stream $stream
+        if ($published -and $published.Owner -eq $metadata.Owner) {
+          return [pscustomobject]@{ Stream = $stream; Owner = $metadata.Owner }
+        }
+      } catch [System.IO.IOException] {
+        if ($stream) { $stream.Dispose() }
       }
-      $text = 'pid=' + $PID + [Environment]::NewLine + 'started=' + $started + [Environment]::NewLine + 'owner=' + $owner + [Environment]::NewLine
-      $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-      $stream.Write($bytes, 0, $bytes.Length)
-      $stream.Flush()
-      return [pscustomobject]@{ Stream = $stream; Owner = $owner }
-    } catch [System.IO.IOException] {
+      if ($stream) { $stream.Dispose() }
+      Remove-OwnedLock -Path $Path -Owner $metadata.Owner | Out-Null
+    } else {
       Remove-StaleLock -Path $Path | Out-Null
-      Start-Sleep -Milliseconds 50
     }
+    Start-Sleep -Milliseconds 50
   }
   throw 'another native host registration is still writing the install directory'
 }
@@ -234,8 +344,7 @@ function Release-InstallLock {
   )
   if (-not $Lock) { return }
   if ($Lock.Stream) { $Lock.Stream.Dispose() }
-  $info = Get-LockInfo -Path $Path
-  if ($info -and $info.Owner -eq $Lock.Owner) { Remove-Item -LiteralPath $Path -Force }
+  Remove-OwnedLock -Path $Path -Owner $Lock.Owner | Out-Null
 }
 
 if ($DryRun) {
