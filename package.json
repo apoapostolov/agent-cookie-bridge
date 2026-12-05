@@ -1,0 +1,23 @@
+{
+  "name": "agent-cookie-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-only, consent-gated cookie access for AI agents",
+  "type": "commonjs",
+  "workspaces": [
+    "packages/core",
+    "packages/chrome",
+    "packages/firefox",
+    "packages/host",
+    "packages/test"
+  ],
+  "scripts": {
+    "build": "node scripts/build-extensions.mjs",
+    "test": "npm run build && node --test packages/test/*.test.js",
+    "lint:firefox": "web-ext lint --source-dir packages/firefox/dist --output=json",
+    "check": "npm run build && npm test && npm run lint:firefox"
+  },
+  "devDependencies": {
+    "web-ext": "^8.0.0"
+  }
+}

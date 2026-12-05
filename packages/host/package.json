@@ -1,0 +1,14 @@
+{
+  "name": "@agent-cookie-bridge/host",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/server.js",
+  "bin": {
+    "agent-cookie-bridge": "bin/bridge.js",
+    "agent-cookie-bridge-host": "bin/host.js",
+    "agent-cookie-bridge-native": "bin/native-host.js"
+  },
+  "dependencies": {
+    "@agent-cookie-bridge/core": "*"
+  }
+}

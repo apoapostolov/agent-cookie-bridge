@@ -1,0 +1,6 @@
+{
+  "name": "@agent-cookie-bridge/chrome",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Chrome MV3 extension package, assembled into dist by the root build script"
+}

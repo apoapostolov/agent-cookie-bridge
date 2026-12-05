@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Agent Cookie Bridge (Firefox)",
+  "version": "0.1.0",
+  "description": "Reads named cookies for allowlisted domains on request from a local host. Sends no telemetry.",
+  "permissions": ["cookies", "storage", "nativeMessaging"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "worker.js",
+    "scripts": ["browser-polyfill.min.js", "shared.js", "background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bridge@agent-cookie-bridge.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
+}

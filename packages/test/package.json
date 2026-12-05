@@ -1,0 +1,9 @@
+{
+  "name": "@agent-cookie-bridge/test",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@agent-cookie-bridge/core": "*",
+    "@agent-cookie-bridge/host": "*"
+  }
+}

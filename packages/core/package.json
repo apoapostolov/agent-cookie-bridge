@@ -1,0 +1,9 @@
+{
+  "name": "@agent-cookie-bridge/core",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "webextension-polyfill": "^0.10.0"
+  }
+}
