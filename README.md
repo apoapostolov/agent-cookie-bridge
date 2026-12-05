@@ -104,7 +104,16 @@ npm test
 npm run lint:firefox
 ```
 
-`npm test` built both extension packages, ran the policy and protocol checks, executed the shipped background script in a Node `vm` harness, exercised the native messaging relay and drove the HTTP endpoint on `127.0.0.1`. It passed 26 tests with exit 0. `web-ext lint` reported zero errors, zero warnings and zero notices with exit 0.
+To rebuild the committed icons from the approved source, install the Python dependency and run the export script:
+
+```bash
+python -m pip install -r tools/requirements.txt
+python tools/prepare_icon.py
+```
+
+The script checks the source SHA-256 and writes the four PNG sizes into `assets/`.
+
+`npm test` built both extension packages, ran the policy and protocol checks, executed the shipped background script in a Node `vm` harness, exercised the native messaging relay and drove the HTTP endpoint on `127.0.0.1`. It passed 44 tests with exit 0. `web-ext lint` reported zero errors, zero warnings and zero notices with exit 0.
 
 Chrome cannot reload an unpacked extension from automation. Installation in a signed-in browser, live cookie reads, live Google session behavior and real native host registration writes remain unverified. The browser owner has not loaded either extension yet. Do not treat this build as proven in a live browser.
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Rebuild browser extension icons from the approved source artwork.
 
-The source has a near-white margin. This script keys that margin to alpha,
-crops to the navy card, centres by the measured ink box, then renders each
-size from a 4x intermediate with LANCZOS. Sizes up to 48px get a light
-sharpening pass. No text is drawn into the icons.
+The source has a near-white margin. This script removes that white matte,
+keys the margin to alpha, crops to the navy card, centres by the measured ink
+box, then renders each size from a 4x intermediate with LANCZOS. Sizes up to
+48px get a light sharpening pass. No text is drawn into the icons.
 """
 
+import os
 from collections import deque
 from hashlib import sha256
 from pathlib import Path
@@ -17,8 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "assets" / "icon-source.png"
 APPROVED_SHA256 = "18f4e8ee99a02567c134ada94d355e9dfd3421e924949c449cef15bc7a61dd98"
 SIZES = (16, 32, 48, 128)
-WHITE = 254
-NAVY = 11
+WHITE = (254, 254, 254)
+NAVY = (11, 29, 51)
 INK_ALPHA = 64
 
 
@@ -56,15 +57,28 @@ def key_background(image):
     output = rgba.load()
     for y in range(height):
         for x in range(width):
-            red, green, blue = pixels[x, y]
-            if seen[y * width + x]:
-                alpha = round((WHITE - red) * 255 / (WHITE - NAVY))
-                alpha = min(255, max(0, alpha))
-                if alpha < 8:
-                    alpha = 0
+            colour = pixels[x, y]
+            if not seen[y * width + x]:
+                output[x, y] = (*colour, 255)
+                continue
+
+            ratios = [
+                (WHITE[channel] - colour[channel]) / (WHITE[channel] - NAVY[channel])
+                for channel in range(3)
+            ]
+            alpha = round(sum(ratios) * 255 / 3)
+            alpha = min(255, max(0, alpha))
+            if alpha < 8:
+                output[x, y] = (*NAVY, 0)
+            elif alpha == 255:
+                output[x, y] = (*colour, 255)
             else:
-                alpha = 255
-            output[x, y] = (red, green, blue, alpha)
+                fraction = alpha / 255
+                unmatte = tuple(
+                    min(255, max(0, round((colour[channel] - (1 - fraction) * WHITE[channel]) / fraction)))
+                    for channel in range(3)
+                )
+                output[x, y] = (*unmatte, alpha)
     return rgba
 
 
@@ -80,6 +94,16 @@ def crop_to_card(image):
     side = max(right - left, bottom - top)
     half = side // 2
     return image.crop((centre_x - half, centre_y - half, centre_x - half + side, centre_y - half + side)), box
+
+
+def save_icon(icon, target):
+    """Write a complete PNG, then replace the target atomically."""
+    temporary = target.with_name(target.name + ".tmp")
+    with open(temporary, "wb") as handle:
+        icon.save(handle, format="PNG", optimize=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, target)
 
 
 def main():
@@ -100,12 +124,12 @@ def main():
         icon = render.resize((size, size), Image.Resampling.LANCZOS)
 
         target = ROOT / "assets" / f"icon-{size}.png"
-        icon.save(target, format="PNG", optimize=True)
+        save_icon(icon, target)
 
         measured = Image.open(target)
         alpha = measured.convert("RGBA").getchannel("A")
         low, high = alpha.getextrema()
-        opaque = sum(alpha.histogram()[9:])
+        opaque = alpha.histogram()[255]
         print(
             f"{target.name}: {measured.width}x{measured.height} {measured.mode}, "
             f"alpha {low}..{high}, opaque {opaque / (size * size):.1%}"

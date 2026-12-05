@@ -3,3 +3,5 @@ node_modules/
 .DS_Store
 packages/chrome/dist/
 packages/firefox/dist/
+packages/*/dist-staging-*/
+packages/*/dist.previous/
