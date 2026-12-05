@@ -6,7 +6,6 @@
   "permissions": ["cookies", "storage", "nativeMessaging"],
   "host_permissions": ["<all_urls>"],
   "background": {
-    "service_worker": "worker.js",
     "scripts": ["browser-polyfill.min.js", "shared.js", "background.js"]
   },
   "browser_specific_settings": {

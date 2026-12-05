@@ -6,18 +6,18 @@ const core = require('@agent-cookie-bridge/core');
 
 const root = path.resolve(__dirname, '..', '..');
 
-test('the Firefox manifest pairs service_worker with scripts and declares no data collection', () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages', 'firefox', 'src', 'manifest.json'), 'utf8'));
+test('the Firefox build uses background scripts without a service worker', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages', 'firefox', 'dist', 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.version, core.VERSION);
-  assert.ok(Array.isArray(manifest.background.scripts));
-  assert.equal(manifest.background.service_worker, 'worker.js');
+  assert.deepEqual(manifest.background.scripts, ['browser-polyfill.min.js', 'shared.js', 'background.js']);
+  assert.equal(Object.hasOwn(manifest.background, 'service_worker'), false);
   assert.deepEqual(manifest.browser_specific_settings.gecko.data_collection_permissions.required, ['none']);
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, '140.0');
 });
 
-test('the Chrome manifest uses a service worker', () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages', 'chrome', 'src', 'manifest.json'), 'utf8'));
+test('the Chrome build uses a service worker', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages', 'chrome', 'dist', 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.version, core.VERSION);
   assert.equal(manifest.background.service_worker, 'worker.js');
