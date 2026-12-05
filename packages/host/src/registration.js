@@ -96,32 +96,83 @@ function lockTimeoutError() {
   return error;
 }
 
-function waitForHolderReady(child, timeoutMs) {
+function holderFailureError(state) {
+  const diagnostic = String(state.diagnostic || '').trim() || 'lock holder exited without a diagnostic';
+  const error = new Error('native host lock holder failed: ' + diagnostic);
+  error.code = 'LOCK_HOLDER_FAILED';
+  error.diagnostic = diagnostic;
+  return error;
+}
+
+function updateDiagnostic(state) {
+  state.diagnostic = ['stdout: ' + (state.stdout || '').trim(), 'stderr: ' + (state.stderr || '').trim(), state.exit || ''].filter(Boolean).join(' | ');
+}
+
+function waitForHolderReady(child, timeoutMs, state) {
   return new Promise((resolve, reject) => {
-    let buffer = '';
     let settled = false;
-    const finish = (error) => {
+    const finishReady = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
+      state.ready = true;
+      resolve();
     };
+    const finishError = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const capture = (field, chunk) => {
+      state[field] = (state[field] || '') + chunk.toString();
+      updateDiagnostic(state);
+    };
+    const lines = () => (state.stdout || '').split(/\r?\n/);
     const timer = setTimeout(() => {
       child.kill();
-      finish(lockTimeoutError());
+      finishError(lockTimeoutError());
     }, timeoutMs + 250);
     child.stdout.on('data', (chunk) => {
-      buffer += chunk.toString();
-      if (buffer.split(/\r?\n/).includes('READY')) finish();
+      capture('stdout', chunk);
+      if (lines().includes('TIMEOUT')) {
+        child.kill();
+        finishError(lockTimeoutError());
+      } else if (lines().includes('READY')) {
+        finishReady();
+      }
     });
-    child.once('error', finish);
-    child.once('exit', () => finish(lockTimeoutError()));
+    child.stderr.on('data', (chunk) => capture('stderr', chunk));
+    child.once('error', (error) => {
+      state.exit = 'error: ' + error.message;
+      updateDiagnostic(state);
+      finishError(holderFailureError(state));
+    });
+    child.once('exit', (code, signal) => {
+      state.exit = 'exit code=' + code + ' signal=' + (signal || 'none');
+      updateDiagnostic(state);
+      if (settled) {
+        if (state.ready && !state.releasing && !state.failure) state.failure = holderFailureError(state);
+        return;
+      }
+      if (lines().includes('TIMEOUT')) finishError(lockTimeoutError());
+      else finishError(holderFailureError(state));
+    });
   });
+}
+
+function assertInstallLockHeld(lock) {
+  if (!lock || !lock.state) throw holderFailureError({ diagnostic: 'no lock state' });
+  if (lock.state.failure) throw lock.state.failure;
+}
+
+function pythonCommand() {
+  return process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 }
 
 async function acquireInstallLock(installDir, timeoutMs = 10000) {
   const windows = process.platform === 'win32';
+  const state = { ready: false, releasing: false, stdout: '', stderr: '', diagnostic: '' };
   let child;
   if (windows) {
     child = spawn('powershell.exe', [
@@ -135,7 +186,7 @@ async function acquireInstallLock(installDir, timeoutMs = 10000) {
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
   } else {
     fs.mkdirSync(installDir, { recursive: true });
-    child = spawn(process.env.PYTHON || 'python3', [
+    child = spawn(pythonCommand(), [
       path.join(__dirname, '..', 'scripts', 'native-host-lock-holder.py'),
       '--path',
       path.join(installDir, '.registration.lock'),
@@ -143,13 +194,14 @@ async function acquireInstallLock(installDir, timeoutMs = 10000) {
       String(timeoutMs)
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
   }
-  await waitForHolderReady(child, timeoutMs);
-  return { child: child, kind: windows ? 'windows-mutex' : 'posix-flock' };
+  await waitForHolderReady(child, timeoutMs, state);
+  return { child: child, kind: windows ? 'windows-mutex' : 'posix-flock', state: state };
 }
 
 async function releaseInstallLock(lock) {
   if (!lock || !lock.child) return;
   const child = lock.child;
+  if (lock.state) lock.state.releasing = true;
   if (child.stdin && !child.stdin.destroyed) child.stdin.end();
   if (child.exitCode !== null || child.signalCode !== null) return;
   await new Promise((resolve) => {
@@ -179,5 +231,8 @@ module.exports = {
   launcherConfigPath,
   ensureLauncherInstalled,
   acquireInstallLock,
-  releaseInstallLock
+  releaseInstallLock,
+  assertInstallLockHeld,
+  waitForHolderReady,
+  pythonCommand
 };

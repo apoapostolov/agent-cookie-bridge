@@ -48,7 +48,9 @@ async function main() {
   if (flags['write-manifest'] === true) {
     const lock = await registration.acquireInstallLock(installDir);
     try {
+      registration.assertInstallLockHeld(lock);
       registration.ensureLauncherInstalled(hostPath);
+      registration.assertInstallLockHeld(lock);
       const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
       console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
     } finally {
@@ -61,8 +63,11 @@ async function main() {
     if (!flags['profile-dir']) throw new Error('Firefox registration needs --profile-dir');
     const lock = await registration.acquireInstallLock(installDir);
     try {
+      registration.assertInstallLockHeld(lock);
       registration.ensureLauncherInstalled(hostPath);
+      registration.assertInstallLockHeld(lock);
       const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
+      registration.assertInstallLockHeld(lock);
       fs.mkdirSync(targetDir, { recursive: true });
       const profileManifest = path.join(targetDir, manifest.name + '.json');
       fs.writeFileSync(profileManifest, JSON.stringify(manifest, null, 2) + '\n');

@@ -49,6 +49,8 @@ node packages/host/bin/bridge.js init --allowlist example.test
 node packages/host/bin/bridge.js serve
 ```
 
+On macOS and Linux, native host registration and the test suite need Python 3. The CLI uses `python3` by default and honors `PYTHON` when that variable names a different command.
+
 `init` writes `~/.agent-cookie-bridge/config.json` and prints the token and port. Keep the token private. `serve` listens on `127.0.0.1` only and stays in the foreground.
 
 ### Chrome

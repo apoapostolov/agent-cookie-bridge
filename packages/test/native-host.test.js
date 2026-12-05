@@ -369,6 +369,10 @@ test('the Node manifest writers use the shared OS lock', async () => {
   const registrationSource = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'src', 'registration.js'), 'utf8');
   assert.equal(source.split('await registration.acquireInstallLock(installDir)').length - 1, 2);
   assert.equal(source.split('await registration.releaseInstallLock(lock)').length - 1, 2);
+  assert.equal(source.split('registration.assertInstallLockHeld(lock);').length - 1, 5);
+  assert.match(source, /assertInstallLockHeld\(lock\);\s*registration\.ensureLauncherInstalled/);
+  assert.match(source, /assertInstallLockHeld\(lock\);\s*const written = registration\.writeManifest/);
+  assert.match(source, /assertInstallLockHeld\(lock\);\s*fs\.mkdirSync\(targetDir/);
   assert.doesNotMatch(registrationSource, /claim|trash|stale|owner token|metadata|lockOwnerIsLive/i);
   const firstLock = source.indexOf('await registration.acquireInstallLock(installDir)');
   const manifestWrite = source.indexOf('registration.writeManifest(', firstLock);
@@ -385,12 +389,58 @@ test('the Node manifest writers use the shared OS lock', async () => {
     const lockPath = path.join(installDir, '.registration.lock');
     fs.writeFileSync(lockPath, 'arbitrary stale text');
     const lock = await registration.acquireInstallLock(installDir, 2000);
-    await assert.rejects(() => registration.acquireInstallLock(installDir, 100), (error) => error.code === 'REGISTRATION_LOCKED');
-    assert.equal(fs.readFileSync(lockPath, 'utf8'), 'arbitrary stale text');
-    await registration.releaseInstallLock(lock);
+    try {
+      await assert.rejects(() => registration.acquireInstallLock(installDir, 100), (error) => error.code === 'REGISTRATION_LOCKED');
+      assert.equal(fs.readFileSync(lockPath, 'utf8'), 'arbitrary stale text');
+    } finally {
+      await registration.releaseInstallLock(lock);
+    }
     const next = await registration.acquireInstallLock(installDir, 2000);
-    await registration.releaseInstallLock(next);
-    assert.equal(fs.readFileSync(lockPath, 'utf8'), 'arbitrary stale text');
+    try {
+      assert.equal(fs.readFileSync(lockPath, 'utf8'), 'arbitrary stale text');
+    } finally {
+      await registration.releaseInstallLock(next);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('holder TIMEOUT and premature exit map to distinct errors', async () => {
+  const timeoutState = {};
+  const timeoutChild = spawn(process.execPath, ['-e', "console.log('TIMEOUT'); process.exit(2)"], { stdio: ['ignore', 'pipe', 'pipe'] });
+  await assert.rejects(() => registration.waitForHolderReady(timeoutChild, 1000, timeoutState), (error) => error.code === 'REGISTRATION_LOCKED');
+
+  const failedState = {};
+  const failedChild = spawn(process.execPath, ['-e', "console.error('permission denied'); process.exit(1)"], { stdio: ['ignore', 'pipe', 'pipe'] });
+  await assert.rejects(() => registration.waitForHolderReady(failedChild, 1000, failedState), (error) => error.code === 'LOCK_HOLDER_FAILED' && error.diagnostic.includes('permission denied'));
+});
+
+test('a holder exit after READY blocks manifest and profile writes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-lock-lost-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const preload = path.resolve(__dirname, 'fixtures', 'lock-lost-preload.js');
+  const installDir = path.join(root, 'install');
+  const profileDir = path.join(root, 'profile');
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    const exe = registration.launcherPath(installDir);
+    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const cases = [
+      ['--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'],
+      ['--browser', 'firefox', '--profile-dir', profileDir]
+    ];
+    for (const args of cases) {
+      const result = spawnSync(process.execPath, ['--require', preload, cli, '--install-dir', installDir].concat(args), { encoding: 'utf8', timeout: 10000 });
+      assert.equal(result.status, 1, result.stderr);
+      const output = JSON.parse(result.stderr);
+      assert.equal(output.error.code, 'LOCK_HOLDER_FAILED');
+      assert.match(output.error.message, /lock holder failed/);
+      assert.match(output.error.message, /signal=SIGTERM|exit code=/);
+    }
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
+    assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -403,12 +453,18 @@ test('an OS lock holder killed mid-hold is released for the next acquisition', a
     const resultPath = path.join(root, 'holder.json');
     const helper = path.resolve(__dirname, 'fixtures', 'lock-contender.js');
     const child = spawn(process.execPath, [helper, installDir, resultPath, '20000'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
     await waitFor(resultPath, 5000);
+    const held = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    assert.equal(held.ok, true, JSON.stringify(held));
     child.kill();
-    await new Promise((resolve) => child.once('exit', resolve));
-    const lock = await registration.acquireInstallLock(installDir, 3000);
-    assert.ok(lock.kind === 'windows-mutex' || lock.kind === 'posix-flock');
-    await registration.releaseInstallLock(lock);
+    await exited;
+    const lock = await registration.acquireInstallLock(installDir, 10000);
+    try {
+      assert.ok(lock.kind === 'windows-mutex' || lock.kind === 'posix-flock');
+    } finally {
+      await registration.releaseInstallLock(lock);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
