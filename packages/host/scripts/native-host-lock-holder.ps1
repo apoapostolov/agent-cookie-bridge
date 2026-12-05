@@ -6,6 +6,16 @@ param(
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
+function IsPathFullyQualified {
+  param(
+    [string]$Path
+  )
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  if ($Path -match '^[A-Za-z]:[\\/]') { return $true }
+  if ($Path.StartsWith('\\')) { return $true }
+  return $false
+}
+
 function Get-LauncherHash {
   param(
     [string]$Path
@@ -148,7 +158,7 @@ function Prepare-Launcher {
     [object]$Command
   )
   $hostPath = [string]$Command.hostPath
-  if (-not [System.IO.Path]::IsPathRooted($hostPath)) {
+  if (-not (IsPathFullyQualified -Path $hostPath)) {
     Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher path must be absolute: ' + $hostPath)
   }
   $expected = [string]$Command.expectedLauncherDigest
@@ -195,10 +205,10 @@ function Prepare-Sidecar {
     if ($line.StartsWith('node=')) { $configNode = $line.Substring('node='.Length) }
     if ($line.StartsWith('hostScript=')) { $configScript = $line.Substring('hostScript='.Length) }
   }
-  if (-not [System.IO.Path]::IsPathRooted($configNode) -or -not (Test-Path -LiteralPath $configNode -PathType Leaf)) {
+  if (-not (IsPathFullyQualified -Path $configNode) -or -not (Test-Path -LiteralPath $configNode -PathType Leaf)) {
     Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured node path is not an existing absolute file: ' + $configNode)
   }
-  if (-not [System.IO.Path]::IsPathRooted($configScript) -or -not (Test-Path -LiteralPath $configScript -PathType Leaf)) {
+  if (-not (IsPathFullyQualified -Path $configScript) -or -not (Test-Path -LiteralPath $configScript -PathType Leaf)) {
     Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured host script is not an existing absolute file: ' + $configScript)
   }
   return $sidecar
@@ -234,7 +244,7 @@ function Invoke-RegistrationCommand {
       if ([string]::IsNullOrWhiteSpace($profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message 'Firefox registration needs a profile directory'
       }
-      if (-not [System.IO.Path]::IsPathRooted($profileDir)) {
+      if (-not (IsPathFullyQualified -Path $profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message ('Firefox profile directory must be absolute: ' + $profileDir)
       }
       $profileManifest = Join-Path (Join-Path $profileDir 'native-messaging-hosts') 'com.agent_cookie_bridge.json'

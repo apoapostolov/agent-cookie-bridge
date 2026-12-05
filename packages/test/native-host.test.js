@@ -275,7 +275,8 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /ConvertFrom-Json/);
   assert.match(holder, /expectedLauncherDigest/);
   assert.match(holder, /native-host-launch\.cfg/);
-  assert.match(holder, /IsPathRooted/);
+  assert.match(holder, /IsPathFullyQualified/);
+  assert.doesNotMatch(holder, /\[System\.IO\.Path\]::IsPathRooted/);
   assert.match(holder, /Write-FileAtomic/);
   assert.match(holder, /PathType Leaf/);
   assert.match(holder, /PathType Container/);
@@ -748,6 +749,27 @@ test('directory-valued launcher configuration is refused', () => {
       assert.equal(result.status, 1, result.stderr);
       assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('drive-relative launcher configuration is refused even when Test-Path resolves it', () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-drive-relative-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  try {
+    makeInstalledLauncher(installDir);
+    fs.writeFileSync(path.join(root, 'node.exe'), '');
+    const drive = path.parse(root).root.slice(0, 2);
+    const driveRelativeNode = drive + 'node.exe';
+    assert.equal(fs.existsSync(path.resolve(root, driveRelativeNode)), true);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + driveRelativeNode, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', cwd: root });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
+    assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
