@@ -105,6 +105,12 @@ def trace(event):
             handle.write('%s %d %d\n' % (event, os.getpid(), time.time_ns()))
 
 
+def write_profile_trace(event, trace_file):
+    if trace_file:
+        with open(trace_file, 'a', encoding='utf-8') as handle:
+            handle.write('%s %d %d\n' % (event, os.getpid(), time.time_ns()))
+
+
 def write_manifest_pair(paths, text):
     stages = [stage_text(path, text) for path in paths]
     backups = [None] * len(paths)
@@ -133,6 +139,8 @@ def write_manifest_pair(paths, text):
             discard(path)
             if backups[index]:
                 os.replace(backups[index], path)
+        if committed:
+            write_profile_trace('rollback', os.environ.get('ACB_TEST_PROFILE_TRACE_FILE'))
         raise
     finally:
         for stage in stages:
@@ -249,12 +257,15 @@ def run_command(command):
             manifest_paths.append(browser_manifest)
             data['browserManifestPath'] = browser_manifest
         if profile_trace and operation == 'register' and browser == 'firefox':
-            with open(profile_trace, 'a', encoding='utf-8') as handle:
-                handle.write('start %d %d\n' % (os.getpid(), time.time_ns()))
-        write_manifest_pair(manifest_paths, manifest_text)
-        if profile_trace and operation == 'register' and browser == 'firefox':
-            with open(profile_trace, 'a', encoding='utf-8') as handle:
-                handle.write('end %d %d\n' % (os.getpid(), time.time_ns()))
+            write_profile_trace('start', profile_trace)
+            profile_delay = int(os.environ.get('ACB_TEST_PROFILE_DELAY_MS', '0') or 0)
+            if profile_delay > 0:
+                time.sleep(profile_delay / 1000.0)
+        try:
+            write_manifest_pair(manifest_paths, manifest_text)
+        finally:
+            if profile_trace and operation == 'register' and browser == 'firefox':
+                write_profile_trace('end', profile_trace)
         return {'ok': True, 'data': data}
     except ValueError as error:
         code, message = error.args[0]

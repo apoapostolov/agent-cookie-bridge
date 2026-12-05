@@ -316,6 +316,10 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /Get-LauncherHash -Path \$hostPath\) -ne \$expected/);
   assert.match(holder, /ACB_TEST_FAIL_PROFILE_COMMIT/);
   assert.match(holder, /ACB_TEST_TRACE_FILE/);
+  assert.match(holder, /Write-ProfileTrace -Event 'start'/);
+  assert.match(holder, /Write-ProfileTrace -Event 'rollback'/);
+  assert.match(holder, /Write-ProfileTrace -Event 'end'/);
+  assert.match(holder, /ACB_TEST_PROFILE_DELAY_MS/);
   assert.match(holder, /Write-Trace -Event 'start'/);
   assert.match(holder, /New-Object System\.IO\.StreamReader\(\[Console\]::OpenStandardInput\(\), \(New-Object System\.Text\.UTF8Encoding\(\$false\)\)\)/);
   assert.doesNotMatch(holder, /\[Console\]::In\.ReadLine\(\)/);
@@ -354,6 +358,10 @@ test('the POSIX holder validates and writes inside flock', () => {
   assert.match(holder, /RESULT /);
   assert.match(holder, /write_pid_marker/);
   assert.match(holder, /profile_trace = os\.environ\.get\('ACB_TEST_PROFILE_TRACE_FILE'\)/);
+  assert.match(holder, /write_profile_trace\('start', profile_trace\)/);
+  assert.match(holder, /write_profile_trace\('rollback', os\.environ\.get\('ACB_TEST_PROFILE_TRACE_FILE'\)/);
+  assert.match(holder, /write_profile_trace\('end', profile_trace\)/);
+  assert.match(holder, /ACB_TEST_PROFILE_DELAY_MS/);
   assert.doesNotMatch(holder, /open\(pid_file, 'w'/);
   assert.match(holder, /operation not in/);
   assert.match(holder, /os\.path\.realpath\(profile_dir\)/);
@@ -861,6 +869,7 @@ test('a failed Firefox commit restores both manifests', () => {
   const profileDir = path.join(root, 'profile');
   const installManifest = path.join(installDir, 'native-host-firefox.json');
   const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
+  const trace = path.join(root, 'profile-trace.txt');
   try {
     makeInstalledLauncher(installDir);
     fs.mkdirSync(path.dirname(profileManifest), { recursive: true });
@@ -868,10 +877,19 @@ test('a failed Firefox commit restores both manifests', () => {
     fs.writeFileSync(profileManifest, 'old profile');
     const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], {
       encoding: 'utf8',
-      env: tempHomeEnv(root, { ACB_TEST_FAIL_PROFILE_COMMIT: '1' })
+      env: tempHomeEnv(root, {
+        ACB_TEST_FAIL_PROFILE_COMMIT: '1',
+        ACB_TEST_PROFILE_TRACE_FILE: trace
+      })
     });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(JSON.parse(result.stderr).error.code, 'WRITE_FAILED');
+    const events = fs.readFileSync(trace, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => {
+      const parts = line.split(' ');
+      return { event: parts[0], time: Number(parts[2]) };
+    });
+    assert.deepEqual(events.map((event) => event.event), ['start', 'rollback', 'end'], JSON.stringify(events));
+    assert.ok(events[0].time <= events[1].time && events[1].time <= events[2].time, JSON.stringify(events));
     assert.equal(fs.readFileSync(installManifest, 'utf8'), 'old install');
     assert.equal(fs.readFileSync(profileManifest, 'utf8'), 'old profile');
     assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.stage-') || name.includes('.backup-')), false);
@@ -1107,7 +1125,7 @@ test('a failed Firefox registry update restores the prior profile manifest', () 
   }
 });
 
-test('POSIX holder writes manifests without a profile trace configured', () => {
+test('POSIX holder writes manifests without a profile trace configured', async () => {
   if (process.platform === 'win32') return;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-no-profile-trace-'));
   const installDir = path.join(root, 'install');
@@ -1137,7 +1155,7 @@ test('POSIX holder writes manifests without a profile trace configured', () => {
         browserManifestDir: browserDir,
         browserManifestName: registration.nativeMessagingManifestName()
       };
-      const output = runPosixHolder(command, root);
+      const output = await runPosixHolder(command, root);
       assert.equal(output.status, 0, JSON.stringify(output));
       assert.equal(output.result.ok, true, JSON.stringify(output));
       const manifestName = item.browser === 'chrome' ? 'native-host-chrome.json' : 'native-host-firefox.json';

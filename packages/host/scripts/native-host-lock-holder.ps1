@@ -88,6 +88,16 @@ function Write-Trace {
   }
 }
 
+function Write-ProfileTrace {
+  param(
+    [string]$Event
+  )
+  $trace = [string]$env:ACB_TEST_PROFILE_TRACE_FILE
+  if ($trace) {
+    Add-Content -LiteralPath $trace -Value ($Event + ' ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+  }
+}
+
 function Write-ManifestPair {
   param(
     [string[]]$Paths,
@@ -136,6 +146,7 @@ function Write-ManifestPair {
         [System.IO.File]::Move($backups[$index], $path)
       }
     }
+    if ($committed.Count -gt 0) { Write-ProfileTrace -Event 'rollback' }
     throw
   } finally {
     foreach ($stage in $stages) { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force } }
@@ -250,11 +261,16 @@ function Invoke-RegistrationCommand {
       $profileManifest = Join-Path (Join-Path $profileDir 'native-messaging-hosts') 'com.agent_cookie_bridge.json'
       $profileTrace = [string]$env:ACB_TEST_PROFILE_TRACE_FILE
       if ($profileTrace) {
-        Add-Content -LiteralPath $profileTrace -Value ('start ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+        Write-ProfileTrace -Event 'start'
+        $profileDelay = 0
+        if ([int]::TryParse([string]$env:ACB_TEST_PROFILE_DELAY_MS, [ref]$profileDelay) -and $profileDelay -gt 0) {
+          Start-Sleep -Milliseconds $profileDelay
+        }
       }
-      Write-ManifestPair -Paths @($installManifest, $profileManifest) -Text $manifestText
-      if ($profileTrace) {
-        Add-Content -LiteralPath $profileTrace -Value ('end ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+      try {
+        Write-ManifestPair -Paths @($installManifest, $profileManifest) -Text $manifestText
+      } finally {
+        if ($profileTrace) { Write-ProfileTrace -Event 'end' }
       }
       $data['installManifestPath'] = $installManifest
       $data['manifestPath'] = $profileManifest
