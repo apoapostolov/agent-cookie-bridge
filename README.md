@@ -47,7 +47,7 @@ node packages/host/bin/bridge.js serve
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id>
 ```
 
-The script writes a wrapper and manifest under `%LOCALAPPDATA%\AgentCookieBridge` and sets the Chrome registry key for `com.agent_cookie_bridge`. Use `-DryRun` first to see what it will write.
+The script writes the shared wrapper `native-host.cmd` and `native-host-chrome.json` under `%LOCALAPPDATA%\AgentCookieBridge`, then points the Chrome registry key for `com.agent_cookie_bridge` at that Chrome manifest. Use `-DryRun` first to see the exact paths.
 
 ### Firefox and Zen
 
@@ -58,7 +58,18 @@ The script writes a wrapper and manifest under `%LOCALAPPDATA%\AgentCookieBridge
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>"
 ```
 
-The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts`, which Firefox runs, alongside `background.service_worker` for a shared cross-browser source.
+The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge` and copies it to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`. The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts`, which Firefox runs, alongside `background.service_worker` for a shared cross-browser source.
+
+### Register both browsers
+
+Register Chrome first, then Firefox. Each browser gets its own manifest, so the second command leaves the first registration intact, and both manifests use the same `native-host.cmd` wrapper.
+
+```bash
+powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser chrome -ExtensionId <extension-id> -DryRun
+powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>" -DryRun
+```
+
+Drop `-DryRun` to write the wrapper, manifests and profile copy, and to set the Chrome registry key.
 
 ## Use
 

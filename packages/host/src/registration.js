@@ -1,3 +1,5 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
 
 function buildManifest(options) {
@@ -19,9 +21,24 @@ function buildManifest(options) {
   return manifest;
 }
 
+function manifestFileName(browser) {
+  if (browser === 'chrome') return 'native-host-chrome.json';
+  if (browser === 'firefox') return 'native-host-firefox.json';
+  throw new Error('Browser must be chrome or firefox');
+}
+
+function writeManifest(options) {
+  const input = options || {};
+  fs.mkdirSync(input.installDir, { recursive: true });
+  const manifest = buildManifest(input);
+  const file = path.join(input.installDir, manifestFileName(input.browser));
+  fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+  return { manifest: manifest, path: file };
+}
+
 function registryKey(browser) {
   if (browser !== 'chrome') throw new Error('Only Chrome uses a native messaging registry key');
   return 'HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + core.NATIVE_HOST_NAME;
 }
 
-module.exports = { buildManifest, registryKey };
+module.exports = { buildManifest, manifestFileName, writeManifest, registryKey };

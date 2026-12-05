@@ -113,3 +113,30 @@ test('native messaging manifests carry the correct origin keys', () => {
   assert.equal(firefox.allowed_origins, undefined);
   assert.equal(registration.registryKey('chrome').endsWith(core.NATIVE_HOST_NAME), true);
 });
+
+test('Chrome and Firefox use separate manifest files in one install directory', () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-registration-'));
+  const hostPath = 'C:/native-host.cmd';
+  try {
+    assert.equal(registration.manifestFileName('chrome'), 'native-host-chrome.json');
+    assert.equal(registration.manifestFileName('firefox'), 'native-host-firefox.json');
+
+    const firefoxWrite = registration.writeManifest({ browser: 'firefox', hostPath, installDir: temp });
+    const beforeChrome = fs.readFileSync(firefoxWrite.path, 'utf8');
+    const chromeWrite = registration.writeManifest({ browser: 'chrome', extensionId: 'abcdefghijklmnop', hostPath, installDir: temp });
+
+    assert.equal(path.basename(firefoxWrite.path), 'native-host-firefox.json');
+    assert.equal(path.basename(chromeWrite.path), 'native-host-chrome.json');
+    assert.equal(fs.readFileSync(firefoxWrite.path, 'utf8'), beforeChrome);
+    assert.deepEqual(JSON.parse(beforeChrome).allowed_extensions, ['bridge@agent-cookie-bridge.local']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(chromeWrite.path, 'utf8')).allowed_origins, ['chrome-extension://abcdefghijklmnop/']);
+    assert.equal(JSON.parse(fs.readFileSync(chromeWrite.path, 'utf8')).allowed_extensions, undefined);
+
+    const script = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'scripts', 'register-native-host.ps1'), 'utf8');
+    assert.match(script, /native-host-chrome\.json/);
+    assert.match(script, /native-host-firefox\.json/);
+    assert.match(script, /native-host\.cmd/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

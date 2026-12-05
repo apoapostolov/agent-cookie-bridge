@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const registration = require('../src/registration');
 
@@ -22,17 +23,29 @@ function parseArgs(argv) {
 
 const flags = parseArgs(process.argv);
 const browser = flags.browser;
-const hostPath = flags['host-path'] || '%LOCALAPPDATA%\\AgentCookieBridge\\native-host.cmd';
+const installDir = flags['install-dir'] || path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
+const hostPath = flags['host-path'] || path.join(installDir, 'native-host.cmd');
 const manifest = registration.buildManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath });
+const manifestName = registration.manifestFileName(browser);
+const manifestPath = path.join(installDir, manifestName);
 
 if (flags['dry-run'] === true) {
-  console.log(JSON.stringify({ ok: true, manifest: manifest, registryKey: browser === 'chrome' ? registration.registryKey(browser) : null }, null, 2));
+  console.log(JSON.stringify({
+    ok: true,
+    manifestFileName: manifestName,
+    manifestPath: manifestPath,
+    manifest: manifest,
+    registryKey: browser === 'chrome' ? registration.registryKey(browser) : null
+  }, null, 2));
+} else if (flags['write-manifest'] === true) {
+  const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
+  console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
 } else if (browser === 'firefox') {
   if (!flags['profile-dir']) throw new Error('Firefox registration needs --profile-dir');
   const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
   fs.mkdirSync(targetDir, { recursive: true });
   fs.writeFileSync(path.join(targetDir, manifest.name + '.json'), JSON.stringify(manifest, null, 2) + '\n');
-  console.log(JSON.stringify({ ok: true, data: { manifestPath: path.join(targetDir, manifest.name + '.json') } }, null, 2));
+  console.log(JSON.stringify({ ok: true, data: { manifestPath: path.join(targetDir, manifest.name + '.json'), installManifestPath: manifestPath } }, null, 2));
 } else {
   console.log(JSON.stringify({
     ok: false,
@@ -40,6 +53,8 @@ if (flags['dry-run'] === true) {
       code: 'CHROME_REGISTRY_REQUIRED',
       message: 'Run the PowerShell registration script to set the Chrome registry key.'
     },
+    manifestFileName: manifestName,
+    manifestPath: manifestPath,
     manifest: manifest,
     registryKey: registration.registryKey(browser)
   }, null, 2));
