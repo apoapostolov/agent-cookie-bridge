@@ -1,6 +1,16 @@
-# Agent Cookie Bridge
+<div align="center">
 
-Agent Cookie Bridge lets an AI agent read named cookies from a signed-in browser profile through a local API. A browser extension is the only component with cookie access. The local host process is the agent-facing API and the transport between the agent and the extension.
+<img src="assets/mark.png" width="96" alt="Agent Cookie Bridge mark: a cookie and a terminal prompt joined by a bridge over a keyhole">
+
+<h1>Agent Cookie Bridge</h1>
+
+<p>Local, consent-gated cookie access for AI agents.</p>
+
+</div>
+
+<img src="assets/hero.webp" width="100%" alt="A browser window and a terminal joined by a bridge with a cookie crossing it">
+
+Agent Cookie Bridge lets an agent read named cookies from a signed-in browser profile through a local API. A browser extension is the only component with cookie access. The local host process is the agent-facing API and the transport between the agent and the extension.
 
 The bridge reads cookies only. It never reads saved passwords and never opens the browser's on-disk cookie jar. Chrome and Firefox do not expose saved passwords to extensions, so password access stays outside this project.
 
@@ -8,25 +18,17 @@ The bridge reads cookies only. It never reads saved passwords and never opens th
 
 **Named cookie export** handles an on-demand read of one cookie for one allowlisted domain. The host checks the allowlist, the extension reads the cookie through the browser API, and the answer includes expiry metadata. There is no bulk cookie dump and no timer that reads every cookie. A cron job can call the same API for specific names at whatever interval it needs.
 
-**Browser-mediated fetch** handles Google and other protected sessions. The agent sends a request, and the extension performs it through the browser with the profile's cookies. The browser carries its own fingerprint, and a server-side `Set-Cookie` response is applied inside the profile. The agent receives status, headers and body. It never receives cookie values. Use this path when a session has to survive.
+**Browser-mediated fetch** handles Google and other protected sessions. The agent sends a request, and the extension performs it through the browser with the profile's cookies. The browser carries its own fingerprint, and a server `Set-Cookie` response is applied inside the profile. The agent receives status, headers and body. It never receives cookie values. Use this path when a session has to survive.
 
-The extension and host talk over Chrome or Firefox native messaging, so that path opens no port. The agent-facing API is a CLI and an HTTP endpoint bound to `127.0.0.1`. The host requires a bearer token and a caller from its allowlist on every HTTP call, refuses browser cross-origin requests, sends no CORS headers, and writes no telemetry. The only outbound request an extension makes is the browser-mediated fetch the agent asked for.
+The extension and host talk over Chrome or Firefox native messaging, so that path opens no port. The agent-facing API is a CLI and an HTTP endpoint bound to `127.0.0.1`. The host requires a bearer token and a caller from its allowlist, sends no CORS headers, and writes an audit file that stores metadata only.
 
-## Consent gate
+## Protected domains
 
-Export starts from deny. Only domains in the host `allowlist` can be read. Google properties and providers that commonly bind sessions to client signals form a protected set; a protected domain returns a structured warning and no value. The default set lives in `packages/core/src/shared.js` and can be extended in the host config.
+Nine domains are protected by default, including Google properties. A protected domain returns a warning and no value. Interactive force with `--force --interactive` overrides it and writes an audit entry; unattended callers cannot force.
 
-The `force` flag overrides a protected domain for an interactive caller. Each force writes a line to `~/.agent-cookie-bridge/audit.jsonl` with timestamp, caller, domain, cookie name and whether force was used. Cookie values are never written to that file. A caller listed in `unattendedCallers` cannot use force, even when it claims to be interactive, and protected domains stay out of unattended pulls even when force is configured for interactive use.
+`expirationDate` is the local deletion time. Reading a cookie again never produces a new cookie. Only a server `Set-Cookie` response rotates a session, and the bridge schedules no refresh from expiry.
 
-This gate controls consent. It does not protect a session. Reading a cookie leaves the session valid. Replaying that cookie from another IP address or browser fingerprint is what breaks the session, because the server checks the new context against the one it issued the cookie to.
-
-## Expiry metadata
-
-When the browser reports `expirationDate`, the export response includes it. A session cookie comes back with `session: true` and no expiry date. `expirationDate` says when the browser will delete the cookie locally. Reading the cookie again never produces a new value. Only a server response can set a new cookie. No scheduler in this project treats expiry as a refresh trigger.
-
-## Install
-
-Node 20 or newer is required. This repository was built and tested on Node 26.12.1. Work from the checkout root.
+## Set up the host
 
 ```bash
 npm install
@@ -85,18 +87,7 @@ Fetch a protected session through the browser without receiving its cookie value
 node packages/host/bin/bridge.js fetch --url https://accounts.google.com/api/me --caller cli
 ```
 
-Both commands read the token from `~/.agent-cookie-bridge/config.json`. Pass `--token` to override it. Adding `--force --interactive` to an export allows a protected domain and writes the audit entry described above. The same calls are available over HTTP as `POST /v1/export` and `POST /v1/fetch` with `Authorization: Bearer <token>` and `X-Caller: <name>` headers, plus `GET /v1/status`.
-
-## Check the build
-
-```bash
-npm test
-npm run lint:firefox
-```
-
-The tests build both extension packages, run the policy and protocol checks, execute the shipped background script in a Node `vm` harness, exercise the native messaging relay and drive the HTTP endpoint on `127.0.0.1`. `web-ext lint` reports zero errors. It reports one warning because Firefox does not support the shared `background.service_worker` key; the `background.scripts` key is the one Firefox runs.
-
-Chrome cannot reload an unpacked extension from automation, and this run had no signed-in browser to drive. Browser installation, live cookie reads and live Google session behavior remain unproven.
+Both commands read the token from `~/.agent-cookie-bridge/config.json`. Pass `--token` to override it. The same calls are available over HTTP as `POST /v1/export` and `POST /v1/fetch` with `Authorization: Bearer <token>` and `X-Caller: <name>` headers, plus `GET /v1/status`.
 
 ## Security
 
@@ -106,4 +97,17 @@ Chrome cannot reload an unpacked extension from automation, and this run had no 
 - The browser-mediated path returns status, headers and body only. `Set-Cookie` headers are filtered from the response, and the browser applies them inside the profile.
 - There is no analytics, telemetry or external network call from the host or extension beyond a fetch the caller requested.
 
-Manifests and packages declare version `0.1.0` because a manifest needs a version. The project has no release, tag or licence choice.
+## Check the build
+
+```bash
+npm test
+npm run lint:firefox
+```
+
+`npm test` built both extension packages, ran the policy and protocol checks, executed the shipped background script in a Node `vm` harness, exercised the native messaging relay and drove the HTTP endpoint on `127.0.0.1`. It passed 26 tests with exit 0. `web-ext lint` reported zero errors and one expected warning because Firefox does not support the shared `background.service_worker` key; the `background.scripts` key is the one Firefox runs.
+
+Chrome cannot reload an unpacked extension from automation. Installation in a signed-in browser, live cookie reads, live Google session behavior and real native host registration writes remain unverified. The browser owner has not loaded either extension yet. Do not treat this build as proven in a live browser.
+
+## Release notes
+
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) for version 1.0.0.
