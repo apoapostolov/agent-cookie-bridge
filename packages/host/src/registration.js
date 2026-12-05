@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
@@ -89,15 +90,99 @@ function ensureLauncherInstalled(hostPath) {
   return { hostPath: hostPath, configPath: configPath, config: config };
 }
 
+function processStartMs(pid) {
+  try {
+    if (process.platform === 'win32') {
+      const script = '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()';
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const value = Number(output.trim());
+      return Number.isFinite(value) ? value : null;
+    }
+    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    const ticksSinceBoot = Number(fields[19]);
+    const btime = Number(fs.readFileSync('/proc/stat', 'utf8').split('\n').find((line) => line.startsWith('btime ')).split(/\s+/)[1]);
+    const clockTicks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim());
+    if (![ticksSinceBoot, btime, clockTicks].every(Number.isFinite)) return null;
+    return Math.round((btime + ticksSinceBoot / clockTicks) * 1000);
+  } catch {
+    return null;
+  }
+}
+
+function processExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function readLockInfo(lockPath) {
+  let lines;
+  try {
+    lines = fs.readFileSync(lockPath, 'utf8').split(/\r?\n/);
+  } catch {
+    return null;
+  }
+  const values = {};
+  for (const line of lines) {
+    const separator = line.indexOf('=');
+    if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
+  }
+  const pid = Number(values.pid);
+  const started = Number(values.started);
+  if (!Number.isInteger(pid) || !Number.isInteger(started) || !values.owner) return null;
+  return { pid: pid, started: started, owner: values.owner };
+}
+
+function lockOwnerIsLive(info) {
+  if (!info) return true;
+  if (!processExists(info.pid)) return false;
+  const started = processStartMs(info.pid);
+  if (started === null) return true;
+  return started === info.started;
+}
+
+function removeStaleLock(lockPath) {
+  const info = readLockInfo(lockPath);
+  if (!info || lockOwnerIsLive(info)) return false;
+  const current = readLockInfo(lockPath);
+  if (!current || current.owner !== info.owner || current.pid !== info.pid || current.started !== info.started) return false;
+  try {
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function acquireInstallLock(installDir, timeoutMs = 10000) {
   fs.mkdirSync(installDir, { recursive: true });
   const lockPath = path.join(installDir, '.registration.lock');
+  const owner = crypto.randomBytes(16).toString('hex');
+  const started = processStartMs(process.pid);
+  if (started === null) {
+    const error = new Error('cannot determine the registration process start time');
+    error.code = 'REGISTRATION_LOCK_UNKNOWN';
+    throw error;
+  }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      return { fd: fs.openSync(lockPath, 'wx'), path: lockPath };
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(fd, 'pid=' + process.pid + '\nstarted=' + started + '\nowner=' + owner + '\n');
+      } catch (error) {
+        fs.closeSync(fd);
+        fs.rmSync(lockPath, { force: true });
+        throw error;
+      }
+      return { fd: fd, path: lockPath, owner: owner };
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      removeStaleLock(lockPath);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
   }
@@ -111,7 +196,8 @@ function releaseInstallLock(lock) {
   try {
     fs.closeSync(lock.fd);
   } finally {
-    fs.rmSync(lock.path, { force: true });
+    const current = readLockInfo(lock.path);
+    if (current && current.owner === lock.owner) fs.rmSync(lock.path, { force: true });
   }
 }
 

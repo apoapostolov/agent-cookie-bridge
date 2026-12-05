@@ -138,6 +138,66 @@ function Publish-Launcher {
   }
 }
 
+function Get-ProcessStartMs {
+  param(
+    [int]$ProcessId
+  )
+  try {
+    $process = Get-Process -Id $ProcessId -ErrorAction Stop
+    return [DateTimeOffset]::new($process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+  } catch {
+    return $null
+  }
+}
+
+function Get-LockInfo {
+  param(
+    [string]$Path
+  )
+  if (-not (Test-Path -LiteralPath $Path)) { return $null }
+  try {
+    $lines = [System.IO.File]::ReadAllLines($Path)
+  } catch {
+    return $null
+  }
+  $values = @{}
+  foreach ($line in $lines) {
+    $separator = $line.IndexOf('=')
+    if ($separator -gt 0) { $values[$line.Substring(0, $separator)] = $line.Substring($separator + 1) }
+  }
+  [int]$lockPid = 0
+  [long]$started = 0
+  if (-not $values.ContainsKey('pid') -or -not $values.ContainsKey('started') -or -not $values.ContainsKey('owner')) { return $null }
+  if (-not [int]::TryParse($values['pid'], [ref]$lockPid)) { return $null }
+  if (-not [long]::TryParse($values['started'], [ref]$started)) { return $null }
+  return [pscustomobject]@{ Pid = $lockPid; Started = $started; Owner = $values['owner'] }
+}
+
+function Test-LiveLockOwner {
+  param(
+    [object]$Info
+  )
+  $actual = Get-ProcessStartMs -ProcessId $Info.Pid
+  if ($null -eq $actual) { return $false }
+  return $actual -eq $Info.Started
+}
+
+function Remove-StaleLock {
+  param(
+    [string]$Path
+  )
+  $info = Get-LockInfo -Path $Path
+  if (-not $info -or (Test-LiveLockOwner -Info $info)) { return $false }
+  $current = Get-LockInfo -Path $Path
+  if (-not $current -or $current.Owner -ne $info.Owner -or $current.Pid -ne $info.Pid -or $current.Started -ne $info.Started) { return $false }
+  try {
+    Remove-Item -LiteralPath $Path -Force
+    return $true
+  } catch {
+    return $false
+  }
+}
+
 function Acquire-InstallLock {
   param(
     [string]$Path,
@@ -146,8 +206,21 @@ function Acquire-InstallLock {
   $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
   while ([DateTime]::UtcNow -lt $deadline) {
     try {
-      return [System.IO.FileStream]::new($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+      $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+      $owner = [Guid]::NewGuid().ToString('N')
+      $started = Get-ProcessStartMs -ProcessId $PID
+      if ($null -eq $started) {
+        $stream.Dispose()
+        Remove-Item -LiteralPath $Path -Force
+        throw 'cannot determine the registration process start time'
+      }
+      $text = 'pid=' + $PID + [Environment]::NewLine + 'started=' + $started + [Environment]::NewLine + 'owner=' + $owner + [Environment]::NewLine
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+      $stream.Write($bytes, 0, $bytes.Length)
+      $stream.Flush()
+      return [pscustomobject]@{ Stream = $stream; Owner = $owner }
     } catch [System.IO.IOException] {
+      Remove-StaleLock -Path $Path | Out-Null
       Start-Sleep -Milliseconds 50
     }
   }
@@ -156,11 +229,13 @@ function Acquire-InstallLock {
 
 function Release-InstallLock {
   param(
-    [System.IO.FileStream]$Stream,
+    [object]$Lock,
     [string]$Path
   )
-  if ($Stream) { $Stream.Dispose() }
-  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+  if (-not $Lock) { return }
+  if ($Lock.Stream) { $Lock.Stream.Dispose() }
+  $info = Get-LockInfo -Path $Path
+  if ($info -and $info.Owner -eq $Lock.Owner) { Remove-Item -LiteralPath $Path -Force }
 }
 
 if ($DryRun) {
@@ -238,7 +313,7 @@ try {
     }
     Write-Output ('registered launcher config: ' + $sidecarPath)
   } finally {
-    Release-InstallLock -Stream $installLock -Path $lockPath
+    Release-InstallLock -Lock $installLock -Path $lockPath
     Remove-StagedFile -Path $stagedConfig
   }
 } finally {
