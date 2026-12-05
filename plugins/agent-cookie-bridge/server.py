@@ -218,7 +218,7 @@ def handle(message: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-cookie-bridge", "version": "0.1.0"},
+                "serverInfo": {"name": "agent-cookie-bridge", "version": "1.0.0"},
             },
         }
     if method == "ping":

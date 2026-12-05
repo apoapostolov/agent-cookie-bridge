@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const core = require('@agent-cookie-bridge/core');
 
 const root = path.resolve(__dirname, '..', '..');
 const paths = {
@@ -104,6 +105,14 @@ test('host calls bypass proxies and use host defaults', () => {
     assert.match(texts[key], /17321/);
     assert.match(texts[key], /HOST_TIMEOUT/);
   }
+});
+
+test('artifact versions match the core version', () => {
+  const version = core.VERSION;
+  const escaped = version.replace(/\./g, '\\.');
+  assert.match(texts.skill, new RegExp(`^version: ${escaped}\s*$`, 'm'));
+  assert.equal(JSON.parse(texts.pluginJson).version, version);
+  assert.match(texts.server, new RegExp(`"serverInfo": \{[^}]*"version": "${escaped}"\}`));
 });
 
 test('plugin manifests use the agent-plugins 1.0.0 schemas', () => {

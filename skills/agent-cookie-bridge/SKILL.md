@@ -1,7 +1,7 @@
 ---
 name: agent-cookie-bridge
 description: "Use for Agent Cookie Bridge cookie export, browser-mediated fetch, host setup, native messaging registration, and cron pulls."
-version: 0.1.0
+version: 1.0.0
 author: Apostol Apostolov (apoapostolov), Hermes Agent
 license: MIT
 category: software-development

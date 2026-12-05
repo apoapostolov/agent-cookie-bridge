@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agent-cookie-bridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Expose the local Agent Cookie Bridge host as two MCP tools: one named cookie export and one browser-mediated fetch. Config, token and caller come from the local host config file.",
   "author": {
     "name": "Apostol Apostolov",
