@@ -60,7 +60,7 @@ The script writes the shared wrapper `native-host.cmd` and `native-host-chrome.j
 powershell.exe -NoProfile -File packages/host/scripts/register-native-host.ps1 -Browser firefox -ProfileDir "C:/Users/<name>/AppData/Mozilla/Firefox/Profiles/<profile>"
 ```
 
-The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge` and copies it to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`. The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts`, which Firefox runs, alongside `background.service_worker` for a shared cross-browser source.
+The script writes `native-host-firefox.json` under `%LOCALAPPDATA%\AgentCookieBridge` and copies it to `<ProfileDir>\native-messaging-hosts\com.agent_cookie_bridge.json`. The add-on ID is fixed at `bridge@agent-cookie-bridge.local`. The Firefox manifest declares `background.scripts` and omits `background.service_worker`, which Firefox does not support.
 
 ### Register both browsers
 
@@ -104,7 +104,7 @@ npm test
 npm run lint:firefox
 ```
 
-`npm test` built both extension packages, ran the policy and protocol checks, executed the shipped background script in a Node `vm` harness, exercised the native messaging relay and drove the HTTP endpoint on `127.0.0.1`. It passed 26 tests with exit 0. `web-ext lint` reported zero errors and one expected warning because Firefox does not support the shared `background.service_worker` key; the `background.scripts` key is the one Firefox runs.
+`npm test` built both extension packages, ran the policy and protocol checks, executed the shipped background script in a Node `vm` harness, exercised the native messaging relay and drove the HTTP endpoint on `127.0.0.1`. It passed 26 tests with exit 0. `web-ext lint` reported zero errors, zero warnings and zero notices with exit 0.
 
 Chrome cannot reload an unpacked extension from automation. Installation in a signed-in browser, live cookie reads, live Google session behavior and real native host registration writes remain unverified. The browser owner has not loaded either extension yet. Do not treat this build as proven in a live browser.
 
