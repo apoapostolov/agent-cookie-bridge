@@ -252,6 +252,7 @@ test('registration publishes and commits runtime config inside the shared lock s
   assert.match(script, /function Publish-CreateOnly/);
   assert.match(script, /function New-LockMetadata/);
   assert.match(script, /function Get-ProcessStartMs/);
+  assert.doesNotMatch(script, /\.claim-/);
   assert.match(script, /\[System\.IO\.File\]::Replace/);
   assert.match(script, /\[System\.IO\.File\]::Move/);
   assert.match(script, /Get-LauncherHash/);
@@ -407,6 +408,7 @@ test('the Node manifest writers use the shared install lock', () => {
   const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
   const source = fs.readFileSync(cli, 'utf8');
   assert.equal(source.split('registration.acquireInstallLock(installDir)').length - 1, 2);
+  assert.doesNotMatch(fs.readFileSync(path.resolve(__dirname, '..', 'host', 'src', 'registration.js'), 'utf8'), /\.claim-/);
   assert.equal(source.split('registration.releaseInstallLock(lock)').length - 1, 2);
   const firstLock = source.indexOf('registration.acquireInstallLock(installDir)');
   const manifestWrite = source.indexOf('registration.writeManifest(', firstLock);
@@ -449,23 +451,31 @@ test('abandoned install locks from dead PIDs are recoverable', () => {
   }
 });
 
-test('two contenders recover the same stale lock without deleting a newer lock', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-lock-race-'));
-  try {
-    const installDir = path.join(root, 'install');
-    fs.mkdirSync(installDir, { recursive: true });
-    fs.writeFileSync(path.join(installDir, '.registration.lock'), 'pid=4194303\nstarted=1\nowner=deadowner\n');
-    const helper = path.resolve(__dirname, 'fixtures', 'lock-contender.js');
-    const results = [path.join(root, 'one.json'), path.join(root, 'two.json')];
-    const children = results.map((result) => spawn(process.execPath, [helper, installDir, result], { stdio: ['ignore', 'pipe', 'pipe'] }));
-    const exits = await Promise.all(children.map((child) => new Promise((resolve) => child.once('exit', (code) => resolve(code)))));
-    assert.deepEqual(exits, [0, 0]);
-    const claims = results.map((result) => JSON.parse(fs.readFileSync(result, 'utf8')));
-    assert.notEqual(claims[0].owner, claims[1].owner);
-    assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
-    assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.claim-') || name.includes('.trash-') || name.includes('.tmp')), false);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+test('two contenders recover stale and incomplete locks without overlapping holds', async () => {
+  const contents = ['pid=4194303\nstarted=1\nowner=deadowner\n', 'pid=4194303\n'];
+  for (const content of contents) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-cli-lock-race-'));
+    try {
+      const installDir = path.join(root, 'install');
+      fs.mkdirSync(installDir, { recursive: true });
+      fs.writeFileSync(path.join(installDir, '.registration.lock'), content);
+      const helper = path.resolve(__dirname, 'fixtures', 'lock-contender.js');
+      const results = [path.join(root, 'one.json'), path.join(root, 'two.json')];
+      const children = results.map((result) => spawn(process.execPath, [helper, installDir, result], { stdio: ['ignore', 'pipe', 'pipe'] }));
+      const exits = await Promise.all(children.map((child) => new Promise((resolve) => child.once('exit', (code) => resolve(code)))));
+      assert.deepEqual(exits, [0, 0]);
+      const holders = results.map((result) => JSON.parse(fs.readFileSync(result, 'utf8')));
+      assert.notEqual(holders[0].owner, holders[1].owner);
+      assert.ok(holders[0].acquiredAt >= holders[1].releasedAt || holders[1].acquiredAt >= holders[0].releasedAt);
+      for (const holder of holders) {
+        assert.match(holder.metadataAtAcquire, /^pid=\d+\nstarted=\d+\nowner=[0-9a-f]{32}\n$/);
+        assert.ok(holder.releasedAt > holder.acquiredAt);
+      }
+      assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
+      assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.claim-') || name.includes('.trash-') || name.includes('.tmp')), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 

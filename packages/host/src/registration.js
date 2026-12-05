@@ -194,30 +194,12 @@ function moveToTrash(filePath) {
 }
 
 function removeStaleLock(lockPath) {
-  const installDir = path.dirname(lockPath);
-  let observedText = readLockText(lockPath);
+  const observedText = readLockText(lockPath);
   if (observedText === null) return false;
   const info = parseLockText(observedText);
   if (info !== null && lockOwnerIsLive(info)) return false;
-  const claimPath = lockPath + '.claim-' + (info ? info.owner : 'incomplete');
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const metadata = buildLockMetadata();
-    const claim = publishMetadata(installDir, claimPath, metadata);
-    if (!claim) {
-      const claimInfo = readLockInfo(claimPath);
-      if (claimInfo !== null && lockOwnerIsLive(claimInfo)) return false;
-      moveToTrash(claimPath);
-      continue;
-    }
-    try {
-      if (readLockText(lockPath) !== observedText) return false;
-      if (!moveToTrash(lockPath)) return false;
-      return true;
-    } finally {
-      moveToTrash(claimPath);
-    }
-  }
-  return false;
+  if (readLockText(lockPath) !== observedText) return false;
+  return moveToTrash(lockPath);
 }
 
 function acquireInstallLock(installDir, timeoutMs = 10000) {

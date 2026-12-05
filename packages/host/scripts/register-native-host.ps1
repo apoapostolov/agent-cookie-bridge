@@ -280,30 +280,12 @@ function Remove-StaleLock {
   param(
     [string]$Path
   )
-  $directory = Split-Path -Parent $Path
   $observed = Get-LockText -Path $Path
   if ($null -eq $observed) { return $false }
   $info = ConvertFrom-LockText -Text $observed
   if ($null -ne $info -and (LockOwnerIsLive -Info $info)) { return $false }
-  $ownerKey = if ($info) { $info.Owner } else { 'incomplete' }
-  $claimPath = $Path + '.claim-' + $ownerKey
-  for ($attempt = 0; $attempt -lt 5; $attempt += 1) {
-    $temp = Join-Path $directory ('.registration-meta-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    $claim = New-LockMetadata -TempPath $temp
-    if (-not (Publish-CreateOnly -TempPath $temp -Destination $claimPath)) {
-      $claimInfo = Get-LockInfo -Path $claimPath
-      if ($null -ne $claimInfo -and (LockOwnerIsLive -Info $claimInfo)) { return $false }
-      Move-ToTrash -Path $claimPath | Out-Null
-      continue
-    }
-    try {
-      if ((Get-LockText -Path $Path) -cne $observed) { return $false }
-      return Move-ToTrash -Path $Path
-    } finally {
-      Move-ToTrash -Path $claimPath | Out-Null
-    }
-  }
-  return $false
+  if ((Get-LockText -Path $Path) -cne $observed) { return $false }
+  return Move-ToTrash -Path $Path
 }
 
 function Acquire-InstallLock {
