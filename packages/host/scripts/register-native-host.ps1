@@ -94,7 +94,7 @@ function Commit-StagedFile {
     [string]$StagedPath
   )
   if (Test-Path -LiteralPath $Path) {
-    [System.IO.File]::Replace($StagedPath, $Path, $null)
+    [System.IO.File]::Replace($StagedPath, $Path, $Path + '.backup-' + [Guid]::NewGuid().ToString('N'))
   } else {
     [System.IO.File]::Move($StagedPath, $Path)
   }
@@ -171,9 +171,7 @@ try {
   $nodePath = Get-NodePath
   $hostScript = Get-HostScriptPath
   $configText = 'node=' + $nodePath + [Environment]::NewLine + 'hostScript=' + $hostScript + [Environment]::NewLine
-  $hadSidecar = Test-Path -LiteralPath $sidecarPath
   $stagedConfig = $null
-  $configCommitted = $false
   try {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     if (Test-Path -LiteralPath $exePath) {
@@ -184,30 +182,37 @@ try {
     }
 
     $stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText
-    if (-not $hadSidecar) {
-      Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
-      $configCommitted = $true
-    }
-    Write-FileAtomic -Path $manifestPath -Text $manifestText
+    Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
 
-    if ($Browser -eq 'chrome') {
-      New-Item -Path $chromeKey -Force | Out-Null
-      Set-ItemProperty -Path $chromeKey -Name '(Default)' -Value $manifestPath
-      Write-Output ('registered Chrome native host: ' + $chromeKey)
-    } else {
-      New-Item -Path $firefoxKey -Force | Out-Null
-      Set-ItemProperty -Path $firefoxKey -Name '(Default)' -Value $manifestPath
-      Write-Output ('registered Firefox registry key: ' + $firefoxKey)
-      $targetDir = Join-Path $resolvedProfileDir 'native-messaging-hosts'
-      New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-      Write-FileAtomic -Path (Join-Path $targetDir ($name + '.json')) -Text $manifestText
-      Write-Output ('registered Firefox native host: ' + (Join-Path $targetDir ($name + '.json')))
+    $hadManifest = Test-Path -LiteralPath $manifestPath
+    $previousManifest = $null
+    if ($hadManifest) { $previousManifest = [System.IO.File]::ReadAllText($manifestPath) }
+    try {
+      Write-FileAtomic -Path $manifestPath -Text $manifestText
+      if ($Browser -eq 'firefox') {
+        $targetDir = Join-Path $resolvedProfileDir 'native-messaging-hosts'
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        Write-FileAtomic -Path (Join-Path $targetDir ($name + '.json')) -Text $manifestText
+        Write-Output ('registered Firefox native host: ' + (Join-Path $targetDir ($name + '.json')))
+      }
+      if ($Browser -eq 'chrome') {
+        New-Item -Path $chromeKey -Force | Out-Null
+        Set-ItemProperty -Path $chromeKey -Name '(Default)' -Value $manifestPath
+        Write-Output ('registered Chrome native host: ' + $chromeKey)
+      } else {
+        New-Item -Path $firefoxKey -Force | Out-Null
+        Set-ItemProperty -Path $firefoxKey -Name '(Default)' -Value $manifestPath
+        Write-Output ('registered Firefox registry key: ' + $firefoxKey)
+      }
+    } catch {
+      if ($hadManifest) {
+        Write-FileAtomic -Path $manifestPath -Text $previousManifest
+      } elseif (Test-Path -LiteralPath $manifestPath) {
+        Remove-Item -LiteralPath $manifestPath -Force
+      }
+      throw
     }
 
-    if (-not $configCommitted) {
-      Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
-      $configCommitted = $true
-    }
     Write-Output ('registered launcher config: ' + $sidecarPath)
   } finally {
     Remove-StagedFile -Path $stagedConfig

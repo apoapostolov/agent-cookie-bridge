@@ -5,7 +5,12 @@ const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
 
 const LAUNCHER_NAME = 'native-host-v1.exe';
+const POSIX_LAUNCHER_NAME = 'native-host-v1.sh';
 const SIDECAR_NAME = 'native-host-launch.cfg';
+
+function isWindows(platform) {
+  return (platform || process.platform) === 'win32';
+}
 
 function buildManifest(options) {
   const input = options || {};
@@ -41,13 +46,44 @@ function writeManifest(options) {
   return { manifest: manifest, path: file };
 }
 
-function launcherDigest() {
-  const template = path.join(__dirname, '..', 'bin', LAUNCHER_NAME);
-  return crypto.createHash('sha256').update(fs.readFileSync(template)).digest('hex').slice(0, 12);
+function launcherTemplateName(platform) {
+  return isWindows(platform) ? LAUNCHER_NAME : POSIX_LAUNCHER_NAME;
 }
 
-function launcherPath(installDir) {
-  return path.join(installDir, 'native-host-v1-' + launcherDigest() + '.exe');
+function launcherTemplatePath(platform) {
+  return path.join(__dirname, '..', 'bin', launcherTemplateName(platform));
+}
+
+function launcherDigestFull(platform) {
+  return crypto.createHash('sha256').update(fs.readFileSync(launcherTemplatePath(platform))).digest('hex');
+}
+
+function launcherDigest(platform) {
+  return launcherDigestFull(platform).slice(0, 12);
+}
+
+function launcherPath(installDir, platform) {
+  const extension = isWindows(platform) ? '.exe' : '.sh';
+  return path.join(installDir, 'native-host-v1-' + launcherDigest(platform) + extension);
+}
+
+function powerShellCommand() {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  const executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  let stats;
+  try {
+    stats = fs.statSync(executable);
+  } catch (error) {
+    const failure = new Error('Windows PowerShell was not found at ' + executable);
+    failure.code = 'POWERSHELL_NOT_FOUND';
+    throw failure;
+  }
+  if (!stats.isFile()) {
+    const failure = new Error('Windows PowerShell is not a file at ' + executable);
+    failure.code = 'POWERSHELL_NOT_FOUND';
+    throw failure;
+  }
+  return executable;
 }
 
 function launcherConfigPath(installDir) {
@@ -70,8 +106,14 @@ function readLauncherConfig(configPath) {
 }
 
 function validateConfiguredPath(value, label, configPath) {
-  if (!path.isAbsolute(value) || !fs.existsSync(value)) {
-    throw installationError(label + ' must be an absolute existing path: ' + value + ' in ' + configPath);
+  let stats;
+  try {
+    stats = fs.statSync(value);
+  } catch (error) {
+    throw installationError(label + ' must be an absolute existing file: ' + value + ' in ' + configPath);
+  }
+  if (!path.isAbsolute(value) || !stats.isFile()) {
+    throw installationError(label + ' must be an absolute existing file: ' + value + ' in ' + configPath);
   }
 }
 
@@ -79,8 +121,8 @@ function ensureLauncherInstalled(hostPath) {
   if (!path.isAbsolute(hostPath)) throw installationError('Launcher path must be absolute: ' + hostPath);
   if (!fs.existsSync(hostPath)) throw installationError('Launcher is not published: ' + hostPath);
 
-  const actual = crypto.createHash('sha256').update(fs.readFileSync(hostPath)).digest('hex').slice(0, 12);
-  if (actual !== launcherDigest()) throw installationError('Launcher hash mismatch: ' + hostPath);
+  const actual = crypto.createHash('sha256').update(fs.readFileSync(hostPath)).digest('hex');
+  if (actual !== launcherDigestFull()) throw installationError('Launcher hash mismatch: ' + hostPath);
 
   const configPath = launcherConfigPath(path.dirname(hostPath));
   if (!fs.existsSync(configPath)) throw installationError('Launcher config is not published: ' + configPath);
@@ -166,11 +208,11 @@ function pythonCommand() {
 }
 
 async function acquireInstallLock(installDir, timeoutMs = 10000) {
-  const windows = process.platform === 'win32';
+  const windows = isWindows();
   const state = { ready: false, releasing: false, stdout: '', stderr: '', diagnostic: '' };
   let child;
   if (windows) {
-    child = spawn('powershell.exe', [
+    child = spawn(powerShellCommand(), [
       '-NoProfile',
       '-ExecutionPolicy',
       'Bypass',
@@ -212,9 +254,10 @@ async function releaseInstallLock(lock) {
 }
 
 async function runProtectedRegistration(command, timeoutMs = 10000) {
-  const windows = process.platform === 'win32';
+  const windows = isWindows();
+  fs.mkdirSync(command.installDir, { recursive: true });
   const child = windows
-    ? spawn('powershell.exe', [
+    ? spawn(powerShellCommand(), [
       '-NoProfile',
       '-ExecutionPolicy',
       'Bypass',
@@ -340,5 +383,9 @@ module.exports = {
   waitForHolderReady,
   runProtectedRegistration,
   pythonCommand,
-  launcherDigest
+  powerShellCommand,
+  isWindows,
+  launcherDigest,
+  launcherDigestFull,
+  launcherTemplatePath
 };

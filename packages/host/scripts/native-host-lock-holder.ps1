@@ -17,7 +17,7 @@ function Get-LauncherHash {
     $stream.Dispose()
     $sha.Dispose()
   }
-  return [System.BitConverter]::ToString($digest).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+  return [System.BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant()
 }
 
 function Write-Result {
@@ -36,7 +36,7 @@ function Write-Failure {
   Write-Result @{ ok = $false; error = @{ code = $Code; message = $Message } }
 }
 
-function Write-FileAtomic {
+function New-StagedFile {
   param(
     [string]$Path,
     [string]$Text
@@ -45,19 +45,86 @@ function Write-FileAtomic {
   if ($directory -and -not (Test-Path -LiteralPath $directory)) {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
   }
-  $temp = $Path + '.tmp-' + [Guid]::NewGuid().ToString('N')
-  $backup = $Path + '.bak-' + [Guid]::NewGuid().ToString('N')
+  $temp = $Path + '.stage-' + [Guid]::NewGuid().ToString('N')
+  [System.IO.File]::WriteAllText($temp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+  return $temp
+}
+
+function Write-FileAtomic {
+  param(
+    [string]$Path,
+    [string]$Text
+  )
+  $staged = New-StagedFile -Path $Path -Text $Text
   try {
-    [System.IO.File]::WriteAllText($temp, $Text, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) {
-      [System.IO.File]::Replace($temp, $Path, $backup)
-      if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
+      [System.IO.File]::Replace($staged, $Path, $Path + '.backup-' + [Guid]::NewGuid().ToString('N'))
     } else {
-      [System.IO.File]::Move($temp, $Path)
+      [System.IO.File]::Move($staged, $Path)
     }
   } finally {
-    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
-    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
+    if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+  }
+}
+
+function Write-Trace {
+  param(
+    [string]$Event
+  )
+  if ($env:ACB_TEST_TRACE_FILE) {
+    Add-Content -LiteralPath $env:ACB_TEST_TRACE_FILE -Value ($Event + ' ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+  }
+}
+
+function Write-ManifestPair {
+  param(
+    [string[]]$Paths,
+    [string]$Text
+  )
+  $stages = @()
+  $backups = @()
+  $committed = @()
+  try {
+    foreach ($path in $Paths) { $stages += New-StagedFile -Path $path -Text $Text }
+    $between = 0
+    if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BETWEEN_WRITES_MS, [ref]$between) -and $between -gt 0) {
+      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { [System.IO.File]::WriteAllText($env:ACB_TEST_PID_FILE_BETWEEN_WRITES, [string]$PID) }
+      Start-Sleep -Milliseconds $between
+    }
+
+    Write-Trace -Event 'start'
+    for ($index = 0; $index -lt $Paths.Count; $index += 1) {
+      $path = $Paths[$index]
+      $backup = $null
+      if (Test-Path -LiteralPath $path) {
+        $backup = $path + '.backup-' + [Guid]::NewGuid().ToString('N')
+        [System.IO.File]::Replace($stages[$index], $path, $backup)
+      } else {
+        [System.IO.File]::Move($stages[$index], $path)
+      }
+      $backups += $backup
+      $committed += $path
+      if ($index -eq 0 -and $env:ACB_TEST_FAIL_PROFILE_COMMIT -eq '1') {
+        throw 'profile manifest commit failed'
+      }
+    }
+    $delay = 0
+    if ([int]::TryParse([string]$env:ACB_TEST_WRITE_DELAY_MS, [ref]$delay) -and $delay -gt 0) {
+      Start-Sleep -Milliseconds $delay
+    }
+    Write-Trace -Event 'end'
+  } catch {
+    for ($index = $committed.Count - 1; $index -ge 0; $index -= 1) {
+      $path = $committed[$index]
+      if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+      if ($backups[$index] -and (Test-Path -LiteralPath $backups[$index])) {
+        [System.IO.File]::Move($backups[$index], $path)
+      }
+    }
+    throw
+  } finally {
+    foreach ($stage in $stages) { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force } }
+    foreach ($backup in $backups) { if ($backup -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Force } }
   }
 }
 
@@ -66,9 +133,70 @@ function Fail-Command {
     [string]$Code,
     [string]$Message
   )
-  $error = [System.Exception]::new($Message)
-  $error.Data['code'] = $Code
-  throw $error
+  $failure = [System.Exception]::new($Message)
+  $failure.Data['code'] = $Code
+  throw $failure
+}
+
+function Prepare-Launcher {
+  param(
+    [object]$Command
+  )
+  $hostPath = [string]$Command.hostPath
+  if (-not [System.IO.Path]::IsPathRooted($hostPath)) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher path must be absolute: ' + $hostPath)
+  }
+  $expected = [string]$Command.expectedLauncherDigest
+  $template = [string]$Command.launcherTemplate
+  if ($template -and -not (Test-Path -LiteralPath $hostPath)) {
+    $directory = Split-Path -Parent $hostPath
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+    $staged = $hostPath + '.stage-' + [Guid]::NewGuid().ToString('N')
+    Copy-Item -LiteralPath $template -Destination $staged -Force
+    [System.IO.File]::Move($staged, $hostPath)
+  }
+  if (-not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher is not published: ' + $hostPath)
+  }
+  if ((Get-LauncherHash -Path $hostPath) -ne $expected) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher hash mismatch: ' + $hostPath)
+  }
+  return $hostPath
+}
+
+function Prepare-Sidecar {
+  param(
+    [string]$HostPath,
+    [object]$Command
+  )
+  $sidecar = Join-Path (Split-Path -Parent $HostPath) 'native-host-launch.cfg'
+  $nodePath = [string]$Command.nodePath
+  $hostScript = [string]$Command.hostScriptPath
+  if (-not (Test-Path -LiteralPath $sidecar) -and ($nodePath -or $hostScript)) {
+    if (-not $nodePath -or -not (Test-Path -LiteralPath $nodePath -PathType Leaf)) {
+      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Node is not an existing file: ' + $nodePath)
+    }
+    if (-not $hostScript -or -not (Test-Path -LiteralPath $hostScript -PathType Leaf)) {
+      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Host script is not an existing file: ' + $hostScript)
+    }
+    Write-FileAtomic -Path $sidecar -Text ('node=' + $nodePath + [Environment]::NewLine + 'hostScript=' + $hostScript + [Environment]::NewLine)
+  }
+  if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf)) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher config is not published: ' + $sidecar)
+  }
+  $configNode = ''
+  $configScript = ''
+  foreach ($line in [System.IO.File]::ReadAllLines($sidecar)) {
+    if ($line.StartsWith('node=')) { $configNode = $line.Substring('node='.Length) }
+    if ($line.StartsWith('hostScript=')) { $configScript = $line.Substring('hostScript='.Length) }
+  }
+  if (-not [System.IO.Path]::IsPathRooted($configNode) -or -not (Test-Path -LiteralPath $configNode -PathType Leaf)) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured node path is not an existing absolute file: ' + $configNode)
+  }
+  if (-not [System.IO.Path]::IsPathRooted($configScript) -or -not (Test-Path -LiteralPath $configScript -PathType Leaf)) {
+    Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured host script is not an existing absolute file: ' + $configScript)
+  }
+  return $sidecar
 }
 
 function Invoke-RegistrationCommand {
@@ -76,34 +204,8 @@ function Invoke-RegistrationCommand {
     [object]$Command
   )
   try {
-    $hostPath = [string]$Command.hostPath
-    if (-not [System.IO.Path]::IsPathRooted($hostPath)) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher path must be absolute: ' + $hostPath)
-    }
-    if (-not (Test-Path -LiteralPath $hostPath)) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher is not published: ' + $hostPath)
-    }
-    $actual = Get-LauncherHash -Path $hostPath
-    if ($actual -ne [string]$Command.expectedLauncherDigest) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher hash mismatch: ' + $hostPath)
-    }
-
-    $sidecar = Join-Path (Split-Path -Parent $hostPath) 'native-host-launch.cfg'
-    if (-not (Test-Path -LiteralPath $sidecar)) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Launcher config is not published: ' + $sidecar)
-    }
-    $nodePath = ''
-    $hostScript = ''
-    foreach ($line in [System.IO.File]::ReadAllLines($sidecar)) {
-      if ($line.StartsWith('node=')) { $nodePath = $line.Substring('node='.Length) }
-      if ($line.StartsWith('hostScript=')) { $hostScript = $line.Substring('hostScript='.Length) }
-    }
-    if (-not [System.IO.Path]::IsPathRooted($nodePath) -or -not (Test-Path -LiteralPath $nodePath)) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured node path is not an existing absolute file: ' + $nodePath)
-    }
-    if (-not [System.IO.Path]::IsPathRooted($hostScript) -or -not (Test-Path -LiteralPath $hostScript)) {
-      Fail-Command -Code 'LAUNCHER_NOT_INSTALLED' -Message ('Configured host script is not an existing absolute file: ' + $hostScript)
-    }
+    $hostPath = Prepare-Launcher -Command $Command
+    Prepare-Sidecar -HostPath $hostPath -Command $Command | Out-Null
 
     $delay = 0
     if ([int]::TryParse([string]$env:ACB_TEST_DELAY_MS, [ref]$delay) -and $delay -gt 0) {
@@ -116,24 +218,33 @@ function Invoke-RegistrationCommand {
     $manifestName = if ($browser -eq 'chrome') { 'native-host-chrome.json' } else { 'native-host-firefox.json' }
     $installManifest = Join-Path $installDir $manifestName
     $manifestText = $Command.manifest | ConvertTo-Json -Depth 6
-    Write-FileAtomic -Path $installManifest -Text $manifestText
-
-    $betweenWritesDelay = 0
-    if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BETWEEN_WRITES_MS, [ref]$betweenWritesDelay) -and $betweenWritesDelay -gt 0) {
-      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { [System.IO.File]::WriteAllText($env:ACB_TEST_PID_FILE_BETWEEN_WRITES, [string]$PID) }
-      Start-Sleep -Milliseconds $betweenWritesDelay
-    }
-
     $data = @{ manifestPath = $installManifest }
+
     if ($browser -eq 'firefox') {
-      $profileDir = [string]$Command.profileDir
+      $profileDir = ([string]$Command.profileDir).Trim()
       if ([string]::IsNullOrWhiteSpace($profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message 'Firefox registration needs a profile directory'
       }
+      if (-not [System.IO.Path]::IsPathRooted($profileDir)) {
+        Fail-Command -Code 'WRITE_FAILED' -Message ('Firefox profile directory must be absolute: ' + $profileDir)
+      }
+      $profileTrace = [string]$env:ACB_TEST_PROFILE_TRACE_FILE
+      if ($profileTrace) {
+        Add-Content -LiteralPath $profileTrace -Value ('start ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+      }
+      $profileDelay = 0
+      if ([int]::TryParse([string]$env:ACB_TEST_PROFILE_DELAY_MS, [ref]$profileDelay) -and $profileDelay -gt 0) {
+        Start-Sleep -Milliseconds $profileDelay
+      }
+      if ($profileTrace) {
+        Add-Content -LiteralPath $profileTrace -Value ('end ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
+      }
       $profileManifest = Join-Path (Join-Path $profileDir 'native-messaging-hosts') 'com.agent_cookie_bridge.json'
-      Write-FileAtomic -Path $profileManifest -Text $manifestText
+      Write-ManifestPair -Paths @($installManifest, $profileManifest) -Text $manifestText
       $data['installManifestPath'] = $installManifest
       $data['manifestPath'] = $profileManifest
+    } else {
+      Write-ManifestPair -Paths @($installManifest) -Text $manifestText
     }
     return @{ ok = $true; data = $data }
   } catch {
