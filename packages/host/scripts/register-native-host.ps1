@@ -112,6 +112,7 @@ function Write-FileAtomic {
     [string]$Path,
     [string]$Text
   )
+  if (Test-Path -LiteralPath $Path -PathType Container) { throw ('target path is a directory: ' + $Path) }
   $staged = New-StagedFile -Path $Path -Text $Text
   try {
     Commit-StagedFile -Path $Path -StagedPath $staged
@@ -181,12 +182,25 @@ try {
       Publish-Launcher -Source $launcherTemplate -Destination $exePath
     }
 
+    $hadSidecar = Test-Path -LiteralPath $sidecarPath -PathType Leaf
+    $previousSidecar = $null
+    if ($hadSidecar) { $previousSidecar = [System.IO.File]::ReadAllText($sidecarPath) }
+    $configCommitted = $false
     $stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText
     Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+    $configCommitted = $true
 
     $hadManifest = Test-Path -LiteralPath $manifestPath
     $previousManifest = $null
     if ($hadManifest) { $previousManifest = [System.IO.File]::ReadAllText($manifestPath) }
+    $profileManifestPath = $null
+    $hadProfileManifest = $false
+    $previousProfileManifest = $null
+    if ($Browser -eq 'firefox') {
+      $profileManifestPath = Join-Path (Join-Path $resolvedProfileDir 'native-messaging-hosts') ($name + '.json')
+      $hadProfileManifest = Test-Path -LiteralPath $profileManifestPath -PathType Leaf
+      if ($hadProfileManifest) { $previousProfileManifest = [System.IO.File]::ReadAllText($profileManifestPath) }
+    }
     try {
       Write-FileAtomic -Path $manifestPath -Text $manifestText
       if ($Browser -eq 'firefox') {
@@ -207,13 +221,29 @@ try {
     } catch {
       if ($hadManifest) {
         Write-FileAtomic -Path $manifestPath -Text $previousManifest
-      } elseif (Test-Path -LiteralPath $manifestPath) {
+      } elseif (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         Remove-Item -LiteralPath $manifestPath -Force
+      }
+      if ($profileManifestPath) {
+        if ($hadProfileManifest) {
+          Write-FileAtomic -Path $profileManifestPath -Text $previousProfileManifest
+        } elseif (Test-Path -LiteralPath $profileManifestPath -PathType Leaf) {
+          Remove-Item -LiteralPath $profileManifestPath -Force
+        }
       }
       throw
     }
 
     Write-Output ('registered launcher config: ' + $sidecarPath)
+  } catch {
+    if ($configCommitted) {
+      if ($hadSidecar) {
+        Write-FileAtomic -Path $sidecarPath -Text $previousSidecar
+      } elseif (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
+        Remove-Item -LiteralPath $sidecarPath -Force
+      }
+    }
+    throw
   } finally {
     Remove-StagedFile -Path $stagedConfig
   }

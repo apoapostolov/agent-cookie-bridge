@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const core = require('@agent-cookie-bridge/core');
 
@@ -84,6 +85,30 @@ function powerShellCommand() {
     throw failure;
   }
   return executable;
+}
+
+function nativeMessagingDirectory(browser, platform, home) {
+  const root = home || os.homedir();
+  if (isWindows(platform)) return '';
+  if (browser === 'chrome') {
+    return platform === 'darwin'
+      ? path.join(root, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts')
+      : path.join(root, '.config', 'google-chrome', 'NativeMessagingHosts');
+  }
+  if (browser === 'firefox') {
+    return platform === 'darwin'
+      ? path.join(root, 'Library', 'Application Support', 'Mozilla', 'NativeMessagingHosts')
+      : path.join(root, '.mozilla', 'native-messaging-hosts');
+  }
+  throw new Error('Browser must be chrome or firefox');
+}
+
+function nativeMessagingManifestName() {
+  return core.NATIVE_HOST_NAME + '.json';
+}
+
+function decodeUtf8Chunks(chunks) {
+  return Buffer.concat(chunks.map((chunk) => Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))).toString('utf8');
 }
 
 function launcherConfigPath(installDir) {
@@ -277,6 +302,7 @@ async function runProtectedRegistration(command, timeoutMs = 10000) {
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
 
   return new Promise((resolve, reject) => {
+    const stdoutChunks = [];
     let stdout = '';
     let stderr = '';
     let spawnError = '';
@@ -339,7 +365,8 @@ async function runProtectedRegistration(command, timeoutMs = 10000) {
       finishError(lockTimeoutError());
     }, timeoutMs + 250);
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
+      stdoutChunks.push(Buffer.from(chunk));
+      stdout = decodeUtf8Chunks(stdoutChunks);
       if (!readySeen && stdout.split(/\r?\n/).some((line) => line.trim() === 'READY')) {
         readySeen = true;
         clearAcquisitionTimer();
@@ -387,5 +414,8 @@ module.exports = {
   isWindows,
   launcherDigest,
   launcherDigestFull,
-  launcherTemplatePath
+  launcherTemplatePath,
+  nativeMessagingDirectory,
+  nativeMessagingManifestName,
+  decodeUtf8Chunks
 };

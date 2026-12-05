@@ -56,6 +56,7 @@ function Write-FileAtomic {
     [string]$Path,
     [string]$Text
   )
+  if (Test-Path -LiteralPath $Path -PathType Container) { throw ('target path is a directory: ' + $Path) }
   $staged = New-StagedFile -Path $Path -Text $Text
   try {
     if (Test-Path -LiteralPath $Path) {
@@ -86,10 +87,13 @@ function Write-ManifestPair {
   $backups = @()
   $committed = @()
   try {
-    foreach ($path in $Paths) { $stages += New-StagedFile -Path $path -Text $Text }
+    foreach ($path in $Paths) {
+      if (Test-Path -LiteralPath $path -PathType Container) { throw ('manifest path is a directory: ' + $path) }
+      $stages += New-StagedFile -Path $path -Text $Text
+    }
     $between = 0
-    if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BETWEEN_WRITES_MS, [ref]$between) -and $between -gt 0) {
-      if ($env:ACB_TEST_PID_FILE_BETWEEN_WRITES) { Write-FileAtomic -Path $env:ACB_TEST_PID_FILE_BETWEEN_WRITES -Text ([string]$PID) }
+    if ([int]::TryParse([string]$env:ACB_TEST_DELAY_BEFORE_COMMITS_MS, [ref]$between) -and $between -gt 0) {
+      if ($env:ACB_TEST_PID_FILE_BEFORE_COMMITS) { Write-FileAtomic -Path $env:ACB_TEST_PID_FILE_BEFORE_COMMITS -Text ([string]$PID) }
       Start-Sleep -Milliseconds $between
     }
 
@@ -226,26 +230,22 @@ function Invoke-RegistrationCommand {
     $data = @{ manifestPath = $installManifest }
 
     if ($operation -eq 'register' -and $browser -eq 'firefox') {
-      $profileDir = ([string]$Command.profileDir).Trim()
+      $profileDir = [string]$Command.profileDir
       if ([string]::IsNullOrWhiteSpace($profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message 'Firefox registration needs a profile directory'
       }
       if (-not [System.IO.Path]::IsPathRooted($profileDir)) {
         Fail-Command -Code 'WRITE_FAILED' -Message ('Firefox profile directory must be absolute: ' + $profileDir)
       }
+      $profileManifest = Join-Path (Join-Path $profileDir 'native-messaging-hosts') 'com.agent_cookie_bridge.json'
       $profileTrace = [string]$env:ACB_TEST_PROFILE_TRACE_FILE
       if ($profileTrace) {
         Add-Content -LiteralPath $profileTrace -Value ('start ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
       }
-      $profileDelay = 0
-      if ([int]::TryParse([string]$env:ACB_TEST_PROFILE_DELAY_MS, [ref]$profileDelay) -and $profileDelay -gt 0) {
-        Start-Sleep -Milliseconds $profileDelay
-      }
+      Write-ManifestPair -Paths @($installManifest, $profileManifest) -Text $manifestText
       if ($profileTrace) {
         Add-Content -LiteralPath $profileTrace -Value ('end ' + $PID + ' ' + [DateTime]::UtcNow.Ticks)
       }
-      $profileManifest = Join-Path (Join-Path $profileDir 'native-messaging-hosts') 'com.agent_cookie_bridge.json'
-      Write-ManifestPair -Paths @($installManifest, $profileManifest) -Text $manifestText
       $data['installManifestPath'] = $installManifest
       $data['manifestPath'] = $profileManifest
     } else {

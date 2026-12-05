@@ -75,16 +75,26 @@ def stage_text(path, text):
 
 
 def commit_stage(stage, path):
+    if os.path.isdir(path):
+        raise ValueError(('WRITE_FAILED', 'manifest path is a directory: ' + path))
     backup = None
     if os.path.exists(path):
         backup = path + '.backup-' + uuid.uuid4().hex
-        os.replace(path, backup)
-    os.replace(stage, path)
+        shutil.copy2(path, backup)
+    try:
+        os.replace(stage, path)
+    except Exception:
+        discard(backup)
+        raise
     return backup
 
 
 def discard(path):
-    if path and os.path.exists(path):
+    if not path or not os.path.exists(path):
+        return
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    else:
         os.unlink(path)
 
 
@@ -100,9 +110,9 @@ def write_manifest_pair(paths, text):
     backups = [None] * len(paths)
     committed = []
     try:
-        between = int(os.environ.get('ACB_TEST_DELAY_BETWEEN_WRITES_MS', '0') or 0)
+        between = int(os.environ.get('ACB_TEST_DELAY_BEFORE_COMMITS_MS', '0') or 0)
         if between > 0:
-            pid_file = os.environ.get('ACB_TEST_PID_FILE_BETWEEN_WRITES')
+            pid_file = os.environ.get('ACB_TEST_PID_FILE_BEFORE_COMMITS')
             if pid_file:
                 write_pid_marker(pid_file, os.getpid())
             time.sleep(between / 1000.0)
@@ -149,7 +159,7 @@ def acquire_flock(path, timeout_ms):
 
 
 def profile_lock_path(profile_dir):
-    absolute = os.path.abspath(profile_dir)
+    absolute = os.path.realpath(profile_dir)
     identity = str(os.getuid()) + '|' + absolute
     digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
     return os.path.join(tempfile.gettempdir(), 'agent-cookie-bridge-profile-' + digest + '.lock')
@@ -163,12 +173,14 @@ def prepare_launcher(command):
     template = command.get('launcherTemplate', '')
     if template and not os.path.isfile(host_path):
         stage = stage_text(host_path, open(template, encoding='utf-8').read())
+        os.chmod(stage, 0o755)
         os.replace(stage, host_path)
-        os.chmod(host_path, 0o755)
     if not os.path.isfile(host_path):
         raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Launcher is not published: ' + host_path))
     if full_digest(host_path) != expected:
         raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Launcher hash mismatch: ' + host_path))
+    if not os.access(host_path, os.X_OK):
+        os.chmod(host_path, 0o755)
     return host_path
 
 
@@ -214,32 +226,35 @@ def run_command(command):
         install_manifest = os.path.join(install_dir, manifest_name)
         manifest_text = json.dumps(command.get('manifest', {}), indent=2) + '\n'
 
+        browser_dir = str(command.get('browserManifestDir', ''))
+        browser_manifest = os.path.join(browser_dir, str(command.get('browserManifestName', 'com.agent_cookie_bridge.json'))) if browser_dir else ''
+        manifest_paths = [install_manifest]
         data = {'manifestPath': install_manifest}
         if operation == 'register' and browser == 'firefox':
-            profile_dir = str(command.get('profileDir', '')).strip()
-            if not profile_dir:
+            profile_dir = str(command.get('profileDir', ''))
+            if not profile_dir.strip():
                 raise ValueError(('WRITE_FAILED', 'Firefox registration needs a profile directory'))
             if not os.path.isabs(profile_dir):
                 raise ValueError(('WRITE_FAILED', 'Firefox profile directory must be absolute: ' + profile_dir))
+            profile_dir = os.path.realpath(profile_dir)
             profile_fd = acquire_flock(profile_lock_path(profile_dir), args.timeout_ms)
             if profile_fd is None:
                 raise ValueError(('REGISTRATION_LOCKED', 'another Firefox registration is still writing this profile'))
             profile_trace = os.environ.get('ACB_TEST_PROFILE_TRACE_FILE')
-            if profile_trace:
-                with open(profile_trace, 'a', encoding='utf-8') as handle:
-                    handle.write('start %d %d\n' % (os.getpid(), time.time_ns()))
-            profile_delay = int(os.environ.get('ACB_TEST_PROFILE_DELAY_MS', '0') or 0)
-            if profile_delay > 0:
-                time.sleep(profile_delay / 1000.0)
-            if profile_trace:
-                with open(profile_trace, 'a', encoding='utf-8') as handle:
-                    handle.write('end %d %d\n' % (os.getpid(), time.time_ns()))
             profile_manifest = os.path.join(profile_dir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')
-            write_manifest_pair([install_manifest, profile_manifest], manifest_text)
+            manifest_paths.append(profile_manifest)
             data['installManifestPath'] = install_manifest
             data['manifestPath'] = profile_manifest
-        else:
-            write_manifest_pair([install_manifest], manifest_text)
+        if browser_manifest:
+            manifest_paths.append(browser_manifest)
+            data['browserManifestPath'] = browser_manifest
+        if profile_trace and operation == 'register' and browser == 'firefox':
+            with open(profile_trace, 'a', encoding='utf-8') as handle:
+                handle.write('start %d %d\n' % (os.getpid(), time.time_ns()))
+        write_manifest_pair(manifest_paths, manifest_text)
+        if profile_trace and operation == 'register' and browser == 'firefox':
+            with open(profile_trace, 'a', encoding='utf-8') as handle:
+                handle.write('end %d %d\n' % (os.getpid(), time.time_ns()))
         return {'ok': True, 'data': data}
     except ValueError as error:
         code, message = error.args[0]

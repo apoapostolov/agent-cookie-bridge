@@ -258,6 +258,8 @@ test('PowerShell registration uses only the named mutex for mutual exclusion', (
   assert.doesNotMatch(script, /registration\.lock|claim|trash|owner|stale|Acquire-InstallLock|Release-InstallLock|New-LockMetadata|Move-ToTrash/i);
   assert.match(script, /Resolve-AbsolutePath -Path \$ProfileDir/);
   assert.match(script, /Write-FileAtomic -Path \$manifestPath -Text \$previousManifest/);
+  assert.match(script, /Write-FileAtomic -Path \$sidecarPath -Text \$previousSidecar/);
+  assert.match(script, /Write-FileAtomic -Path \$profileManifestPath -Text \$previousProfileManifest/);
   assert.match(script, /WindowsIdentity\]::GetCurrent\(\)\.User\.Value/);
   assert.match(script, /\[System\.IO\.File\]::Replace/);
   assert.match(script, /\[System\.IO\.File\]::Move/);
@@ -276,6 +278,7 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /IsPathRooted/);
   assert.match(holder, /Write-FileAtomic/);
   assert.match(holder, /PathType Leaf/);
+  assert.match(holder, /PathType Container/);
   assert.match(holder, /Write-ManifestPair/);
   assert.match(holder, /Get-LauncherHash -Path \$hostPath\) -ne \$expected/);
   assert.match(holder, /ACB_TEST_FAIL_PROFILE_COMMIT/);
@@ -284,10 +287,10 @@ test('the Windows holder validates and writes inside the named mutex', () => {
   assert.match(holder, /New-Object System\.IO\.StreamReader\(\[Console\]::OpenStandardInput\(\), \(New-Object System\.Text\.UTF8Encoding\(\$false\)\)\)/);
   assert.doesNotMatch(holder, /\[Console\]::In\.ReadLine\(\)/);
   assert.match(holder, /Write-FileAtomic -Path \$env:ACB_TEST_PID_FILE/);
-  assert.match(holder, /Write-FileAtomic -Path \$env:ACB_TEST_PID_FILE_BETWEEN_WRITES/);
+  assert.match(holder, /Write-FileAtomic -Path \$env:ACB_TEST_PID_FILE_BEFORE_COMMITS/);
   assert.match(holder, /operation -ne 'install-manifest'/);
-  assert.match(holder, /ACB_TEST_DELAY_BETWEEN_WRITES_MS/);
-  assert.match(holder, /ACB_TEST_PID_FILE_BETWEEN_WRITES/);
+  assert.match(holder, /ACB_TEST_DELAY_BEFORE_COMMITS_MS/);
+  assert.match(holder, /ACB_TEST_PID_FILE_BEFORE_COMMITS/);
   assert.match(holder, /RESULT /);
   assert.match(holder, /ReleaseMutex\(\)/);
   assert.match(holder, /WriteLine\('READY'\)/);
@@ -311,18 +314,23 @@ test('the POSIX holder validates and writes inside flock', () => {
   assert.match(holder, /ACB_TEST_FAIL_PROFILE_COMMIT/);
   assert.match(holder, /ACB_TEST_TRACE_FILE/);
   assert.match(holder, /os\.replace/);
-  assert.match(holder, /ACB_TEST_DELAY_BETWEEN_WRITES_MS/);
-  assert.match(holder, /ACB_TEST_PID_FILE_BETWEEN_WRITES/);
+  assert.match(holder, /ACB_TEST_DELAY_BEFORE_COMMITS_MS/);
+  assert.match(holder, /ACB_TEST_PID_FILE_BEFORE_COMMITS/);
   assert.match(holder, /print\('READY'/);
   assert.ok(holder.indexOf("print('READY'") < holder.indexOf('sys.stdin.readline()'));
   assert.match(holder, /RESULT /);
   assert.match(holder, /write_pid_marker/);
   assert.doesNotMatch(holder, /open\(pid_file, 'w'/);
   assert.match(holder, /operation not in/);
+  assert.match(holder, /os\.path\.realpath\(profile_dir\)/);
+  assert.match(holder, /os\.chmod\(stage, 0o755\)/);
+  assert.match(holder, /os\.access\(host_path, os\.X_OK\)/);
+  assert.match(holder, /browserManifestDir/);
+  assert.match(holder, /ACB_TEST_DELAY_BEFORE_COMMITS_MS/);
   assert.doesNotMatch(holder, /owner|stale|claim|trash/i);
 });
 
-function runRegistrationHarness(root, profileDir) {
+function runRegistrationHarness(root, profileDir, failRegistry) {
   const installDir = path.join(root, 'AgentCookieBridge');
   const workDir = path.join(root, 'cwd');
   const tracePath = path.join(root, 'trace.txt');
@@ -343,7 +351,7 @@ function runRegistrationHarness(root, profileDir) {
     profileDir,
     '-TracePath',
     tracePath
-  ], { encoding: 'utf8', timeout: 30000 });
+  ].concat(failRegistry ? ['-FailRegistry'] : []), { encoding: 'utf8', timeout: 30000 });
   const trace = fs.existsSync(tracePath)
     ? fs.readFileSync(tracePath, 'utf8').split(/\r?\n/).filter(Boolean)
     : [];
@@ -377,7 +385,7 @@ test('registration publishes a launcher and resolves a relative Firefox profile 
   }
 });
 
-test('a failed Firefox registration leaves browser-visible registration unchanged', () => {
+test('a failed Firefox registration restores the shared sidecar and browser-visible registration', () => {
   if (process.platform !== 'win32') return;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-register-fail-'));
   const installDir = path.join(root, 'AgentCookieBridge');
@@ -394,6 +402,7 @@ test('a failed Firefox registration leaves browser-visible registration unchange
     const run = runRegistrationHarness(root, 'profile');
     assert.notEqual(run.result.status, 0);
     assert.equal(fs.existsSync(manifestPath), false);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), oldConfig);
     assert.equal(run.trace.some((line) => line.startsWith('registry-new:')), false);
     assert.equal(fs.readdirSync(installDir).some((name) => name.includes('.stage-') || name.includes('.tmp-')), false);
     assert.equal(fs.existsSync(path.join(installDir, '.registration.lock')), false);
@@ -436,6 +445,8 @@ test('the CLI delegates protected writes to the lock holder', async () => {
   assert.doesNotMatch(source, /acquireInstallLock|releaseInstallLock|assertInstallLockHeld|writeManifest\(|fs\.mkdirSync|fs\.writeFileSync/);
   assert.match(source, /expectedLauncherDigest: registration\.launcherDigestFull\(\)/);
   assert.match(source, /operation: operation/);
+  assert.match(source, /profileDir = flags\['profile-dir'\]/);
+  assert.match(source, /browserManifestDir/);
   assert.match(source, /install-manifest/);
   assert.doesNotMatch(registrationSource, /assertInstallLockHeld|claim|trash|stale|owner token|metadata|lockOwnerIsLive/i);
 
@@ -480,10 +491,7 @@ test('killing the holder before its write stops registration and the lock is reu
   const pidFile = path.join(root, 'holder.pid');
   const args = ['--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'];
   try {
-    fs.mkdirSync(installDir, { recursive: true });
-    const exe = registration.launcherPath(installDir);
-    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
-    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const exe = makeInstalledLauncher(installDir);
 
     const child = spawn(process.execPath, [cli].concat(args), {
       encoding: 'utf8',
@@ -520,10 +528,7 @@ test('a slow registration after acquisition is not killed by the acquisition tim
   const originalDelay = process.env.ACB_TEST_DELAY_MS;
   const originalPidFile = process.env.ACB_TEST_PID_FILE;
   try {
-    fs.mkdirSync(installDir, { recursive: true });
-    const exe = registration.launcherPath(installDir);
-    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
-    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const exe = makeInstalledLauncher(installDir);
 
     process.env.ACB_TEST_DELAY_MS = '1800';
     delete process.env.ACB_TEST_PID_FILE;
@@ -548,8 +553,8 @@ test('a slow registration after acquisition is not killed by the acquisition tim
   }
 });
 
-test('killing the holder between install and profile writes leaves no profile manifest', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-holder-between-writes-'));
+test('killing the holder before either manifest commit leaves both manifests unchanged', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-holder-before-commits-'));
   const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
   const installDir = path.join(root, 'install');
   const profileDir = path.join(root, 'profile');
@@ -557,14 +562,11 @@ test('killing the holder between install and profile writes leaves no profile ma
   const args = ['--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir];
   const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
   try {
-    fs.mkdirSync(installDir, { recursive: true });
-    const exe = registration.launcherPath(installDir);
-    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
-    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const exe = makeInstalledLauncher(installDir);
 
     const child = spawn(process.execPath, [cli].concat(args), {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ACB_TEST_DELAY_BETWEEN_WRITES_MS: '2000', ACB_TEST_PID_FILE_BETWEEN_WRITES: pidFile }),
+      env: Object.assign({}, process.env, { ACB_TEST_DELAY_BEFORE_COMMITS_MS: '2000', ACB_TEST_PID_FILE_BEFORE_COMMITS: pidFile }),
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let stdout = '';
@@ -591,8 +593,8 @@ test('killing the holder between install and profile writes leaves no profile ma
     }
 
     const retryEnv = Object.assign({}, process.env);
-    delete retryEnv.ACB_TEST_DELAY_BETWEEN_WRITES_MS;
-    delete retryEnv.ACB_TEST_PID_FILE_BETWEEN_WRITES;
+    delete retryEnv.ACB_TEST_DELAY_BEFORE_COMMITS_MS;
+    delete retryEnv.ACB_TEST_PID_FILE_BEFORE_COMMITS;
     const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
     assert.equal(retry.status, 0, retry.stderr);
     assert.equal(fs.existsSync(profileManifest), true);
@@ -663,9 +665,7 @@ test('the Node manifest writers reject invalid launcher config paths', () => {
     ['node=' + process.execPath, 'hostScript=native-host.js']
   ];
   try {
-    fs.mkdirSync(installDir, { recursive: true });
-    const exe = registration.launcherPath(installDir);
-    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
+    const exe = makeInstalledLauncher(installDir);
     for (const lines of configs) {
       fs.writeFileSync(registration.launcherConfigPath(installDir), lines.concat('').join('\r\n'));
       const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
@@ -684,10 +684,7 @@ test('the Node manifest writers publish manifests only for an installed launcher
   const installDir = path.join(root, 'install');
   const profileDir = path.join(root, 'profile');
   try {
-    fs.mkdirSync(installDir, { recursive: true });
-    const exe = registration.launcherPath(installDir);
-    fs.copyFileSync(path.resolve(__dirname, '..', 'host', 'bin', 'native-host-v1.exe'), exe);
-    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const exe = makeInstalledLauncher(installDir);
 
     const chrome = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
     assert.equal(chrome.status, 0, chrome.stderr);
@@ -989,6 +986,63 @@ test('invalid holder PID markers are rejected before signaling', async () => {
     await assert.rejects(() => waitForPid(empty, 100), /Invalid holder PID marker/);
     await assert.rejects(() => waitForPid(zero, 100), /Invalid holder PID marker/);
     await assert.rejects(() => waitForPid(invalid, 100), /Invalid holder PID marker/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a directory at the manifest path is refused before any replacement', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-manifest-dir-'));
+  const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
+  const installDir = path.join(root, 'install');
+  const manifestPath = path.join(installDir, 'native-host-chrome.json');
+  try {
+    makeInstalledLauncher(installDir);
+    fs.mkdirSync(manifestPath);
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(JSON.parse(result.stderr).error.code, 'WRITE_FAILED');
+    assert.equal(fs.statSync(manifestPath).isDirectory(), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('multibyte holder output is decoded once across buffers', () => {
+  const text = 'C:\\Users\\桥\\manifest.json';
+  const bytes = Buffer.from(text, 'utf8');
+  const split = Math.floor(bytes.length / 2);
+  const decoded = registration.decodeUtf8Chunks([bytes.slice(0, split), bytes.slice(split)]);
+  assert.equal(decoded, text);
+});
+
+test('POSIX browser manifest directories are selectable without changing host OS', () => {
+  const home = path.join(os.tmpdir(), 'acb-home-probe');
+  assert.equal(registration.nativeMessagingDirectory('chrome', 'linux', home), path.join(home, '.config', 'google-chrome', 'NativeMessagingHosts'));
+  assert.equal(registration.nativeMessagingDirectory('chrome', 'darwin', home), path.join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts'));
+  assert.equal(registration.nativeMessagingDirectory('firefox', 'linux', home), path.join(home, '.mozilla', 'native-messaging-hosts'));
+  assert.equal(registration.nativeMessagingDirectory('firefox', 'darwin', home), path.join(home, 'Library', 'Application Support', 'Mozilla', 'NativeMessagingHosts'));
+  assert.equal(registration.nativeMessagingManifestName(), 'com.agent_cookie_bridge.json');
+});
+
+test('a failed Firefox registry update restores the prior profile manifest', () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-registry-fail-'));
+  const installDir = path.join(root, 'AgentCookieBridge');
+  const workDir = path.join(root, 'cwd');
+  const profileDir = path.join(workDir, 'profile');
+  const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
+  const oldProfile = 'old profile manifest';
+  const oldInstall = 'old install manifest';
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.mkdirSync(path.dirname(profileManifest), { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'native-host-firefox.json'), oldInstall);
+    fs.writeFileSync(profileManifest, oldProfile);
+    const run = runRegistrationHarness(root, 'profile', true);
+    assert.notEqual(run.result.status, 0);
+    assert.equal(fs.readFileSync(path.join(installDir, 'native-host-firefox.json'), 'utf8'), oldInstall);
+    assert.equal(fs.readFileSync(profileManifest, 'utf8'), oldProfile);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

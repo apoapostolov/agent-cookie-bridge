@@ -49,7 +49,7 @@ async function main() {
     let profileDir = '';
     if (operation === 'register' && browser === 'firefox') {
       if (typeof flags['profile-dir'] !== 'string' || !flags['profile-dir'].trim()) throw new Error('Firefox registration needs --profile-dir');
-      profileDir = flags['profile-dir'].trim();
+      profileDir = flags['profile-dir'];
       if (!path.isAbsolute(profileDir)) throw new Error('Firefox profile directory must be absolute: ' + profileDir);
     }
     const result = await registration.runProtectedRegistration({
@@ -64,7 +64,9 @@ async function main() {
       expectedLauncherDigest: registration.launcherDigestFull(),
       launcherTemplate: registration.launcherTemplatePath(),
       nodePath: process.execPath,
-      hostScriptPath: path.join(__dirname, 'native-host.js')
+      hostScriptPath: path.join(__dirname, 'native-host.js'),
+      browserManifestDir: registration.isWindows() ? '' : registration.nativeMessagingDirectory(browser),
+      browserManifestName: registration.nativeMessagingManifestName()
     });
     console.log(JSON.stringify(result, null, 2));
     return;

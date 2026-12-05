@@ -8,7 +8,8 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$ProfileDir,
   [Parameter(Mandatory = $true)]
-  [string]$TracePath
+  [string]$TracePath,
+  [switch]$FailRegistry
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ function Set-ItemProperty {
   )
   if ($Path -like 'HKCU:*') {
     Add-Trace ('registry-set:' + $Path + '|' + $Name + '|' + $Value)
+    if ($FailRegistry) { throw 'simulated registry failure' }
     return
   }
   return Microsoft.PowerShell.Management\Set-ItemProperty -Path $Path -Name $Name -Value $Value -ErrorAction Stop
