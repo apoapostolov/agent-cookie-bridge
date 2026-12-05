@@ -1011,7 +1011,8 @@ test('a directory at the manifest path is refused before any replacement', () =>
 test('multibyte holder output is decoded once across buffers', () => {
   const text = 'C:\\Users\\桥\\manifest.json';
   const bytes = Buffer.from(text, 'utf8');
-  const split = Math.floor(bytes.length / 2);
+  // Split inside the three-byte UTF-8 sequence for 桥, which occupies bytes 9 through 11.
+  const split = 10;
   const decoded = registration.decodeUtf8Chunks([bytes.slice(0, split), bytes.slice(split)]);
   assert.equal(decoded, text);
 });
