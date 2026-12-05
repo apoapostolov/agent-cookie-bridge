@@ -65,7 +65,7 @@ async function main() {
       launcherTemplate: registration.launcherTemplatePath(),
       nodePath: process.execPath,
       hostScriptPath: path.join(__dirname, 'native-host.js'),
-      browserManifestDir: registration.isWindows() ? '' : registration.nativeMessagingDirectory(browser),
+      browserManifestDir: registration.isWindows() ? '' : registration.nativeMessagingDirectory(browser, registration.platform()),
       browserManifestName: registration.nativeMessagingManifestName()
     });
     console.log(JSON.stringify(result, null, 2));

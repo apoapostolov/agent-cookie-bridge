@@ -10,6 +10,23 @@ const registration = require(path.resolve(__dirname, '..', 'host', 'src', 'regis
 const configStore = require(path.resolve(__dirname, '..', 'host', 'src', 'config.js'));
 
 const nativeHost = path.resolve(__dirname, '..', 'host', 'bin', 'native-host.js');
+const originalHome = process.env.HOME || process.env.USERPROFILE || '';
+const originalManifestPaths = originalHome ? [
+  path.join(originalHome, '.config', 'google-chrome', 'NativeMessagingHosts', 'com.agent_cookie_bridge.json'),
+  path.join(originalHome, '.mozilla', 'native-messaging-hosts', 'com.agent_cookie_bridge.json'),
+  path.join(originalHome, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts', 'com.agent_cookie_bridge.json'),
+  path.join(originalHome, 'Library', 'Application Support', 'Mozilla', 'NativeMessagingHosts', 'com.agent_cookie_bridge.json')
+] : [];
+const originalManifestSnapshot = originalManifestPaths.map((file) => ({ file: file, exists: fs.existsSync(file), text: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '' }));
+
+function tempHomeEnv(root, overrides) {
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = Object.assign({}, process.env, overrides || {});
+  env.HOME = home;
+  if (process.platform === 'win32') env.USERPROFILE = home;
+  return env;
+}
 
 function makeInstalledLauncher(installDir) {
   fs.mkdirSync(installDir, { recursive: true });
@@ -17,6 +34,21 @@ function makeInstalledLauncher(installDir) {
   fs.copyFileSync(registration.launcherTemplatePath(), hostPath);
   fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
   return hostPath;
+}
+
+async function runPosixHolder(command, root) {
+  const holder = path.resolve(__dirname, '..', 'host', 'scripts', 'native-host-lock-holder.py');
+  const env = tempHomeEnv(root);
+  delete env.ACB_TEST_PROFILE_TRACE_FILE;
+  const result = spawnSync(registration.pythonCommand(), [holder, '--command', '--path', path.join(command.installDir, '.registration.lock'), '--timeout-ms', '10000'], {
+    input: JSON.stringify(command) + '\n',
+    encoding: 'utf8',
+    env: env,
+    timeout: 10000
+  });
+  const line = result.stdout.split(/\r?\n/).find((item) => item.startsWith('RESULT '));
+  assert.ok(line, result.stdout + result.stderr);
+  return { status: result.status, result: JSON.parse(line.slice('RESULT '.length)) };
 }
 
 async function waitForPid(file, timeoutMs) {
@@ -321,6 +353,7 @@ test('the POSIX holder validates and writes inside flock', () => {
   assert.ok(holder.indexOf("print('READY'") < holder.indexOf('sys.stdin.readline()'));
   assert.match(holder, /RESULT /);
   assert.match(holder, /write_pid_marker/);
+  assert.match(holder, /profile_trace = os\.environ\.get\('ACB_TEST_PROFILE_TRACE_FILE'\)/);
   assert.doesNotMatch(holder, /open\(pid_file, 'w'/);
   assert.match(holder, /operation not in/);
   assert.match(holder, /os\.path\.realpath\(profile_dir\)/);
@@ -446,6 +479,7 @@ test('the CLI delegates protected writes to the lock holder', async () => {
   assert.doesNotMatch(source, /acquireInstallLock|releaseInstallLock|assertInstallLockHeld|writeManifest\(|fs\.mkdirSync|fs\.writeFileSync/);
   assert.match(source, /expectedLauncherDigest: registration\.launcherDigestFull\(\)/);
   assert.match(source, /operation: operation/);
+  assert.match(source, /nativeMessagingDirectory\(browser, registration\.platform\(\)\)/);
   assert.match(source, /profileDir = flags\['profile-dir'\]/);
   assert.match(source, /browserManifestDir/);
   assert.match(source, /install-manifest/);
@@ -496,7 +530,7 @@ test('killing the holder before its write stops registration and the lock is reu
 
     const child = spawn(process.execPath, [cli].concat(args), {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ACB_TEST_DELAY_MS: '2000', ACB_TEST_PID_FILE: pidFile }),
+      env: tempHomeEnv(root, { ACB_TEST_DELAY_MS: '2000', ACB_TEST_PID_FILE: pidFile }),
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let stdout = '';
@@ -512,7 +546,7 @@ test('killing the holder before its write stops registration and the lock is reu
     assert.equal(stdout.trim(), '');
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
 
-    const retryEnv = Object.assign({}, process.env);
+    const retryEnv = tempHomeEnv(root);
     delete retryEnv.ACB_TEST_DELAY_MS;
     delete retryEnv.ACB_TEST_PID_FILE;
     const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
@@ -567,7 +601,7 @@ test('killing the holder before either manifest commit leaves both manifests unc
 
     const child = spawn(process.execPath, [cli].concat(args), {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ACB_TEST_DELAY_BEFORE_COMMITS_MS: '2000', ACB_TEST_PID_FILE_BEFORE_COMMITS: pidFile }),
+      env: tempHomeEnv(root, { ACB_TEST_DELAY_BEFORE_COMMITS_MS: '2000', ACB_TEST_PID_FILE_BEFORE_COMMITS: pidFile }),
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let stdout = '';
@@ -593,7 +627,7 @@ test('killing the holder before either manifest commit leaves both manifests unc
       await registration.releaseInstallLock(lock);
     }
 
-    const retryEnv = Object.assign({}, process.env);
+    const retryEnv = tempHomeEnv(root);
     delete retryEnv.ACB_TEST_DELAY_BEFORE_COMMITS_MS;
     delete retryEnv.ACB_TEST_PID_FILE_BEFORE_COMMITS;
     const retry = spawnSync(process.execPath, [cli].concat(args), { encoding: 'utf8', env: retryEnv, timeout: 10000 });
@@ -669,7 +703,7 @@ test('the Node manifest writers reject invalid launcher config paths', () => {
     const exe = makeInstalledLauncher(installDir);
     for (const lines of configs) {
       fs.writeFileSync(registration.launcherConfigPath(installDir), lines.concat('').join('\r\n'));
-      const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root) });
       assert.equal(result.status, 1, result.stderr);
       assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
     }
@@ -687,11 +721,11 @@ test('the Node manifest writers publish manifests only for an installed launcher
   try {
     const exe = makeInstalledLauncher(installDir);
 
-    const chrome = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+    const chrome = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(chrome.status, 0, chrome.stderr);
     assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'native-host-chrome.json'), 'utf8')).path, exe);
 
-    const firefox = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8' });
+    const firefox = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(firefox.status, 0, firefox.stderr);
     const profileManifest = path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json');
     assert.equal(JSON.parse(fs.readFileSync(profileManifest, 'utf8')).path, exe);
@@ -721,7 +755,7 @@ test('protected registration creates a missing install directory', () => {
   const cli = path.resolve(__dirname, '..', 'host', 'bin', 'register-native-host.js');
   const installDir = path.join(root, 'new', 'install');
   try {
-    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', timeout: 10000 });
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root), timeout: 10000 });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(registration.launcherPath(installDir)), true);
     assert.equal(fs.existsSync(registration.launcherConfigPath(installDir)), true);
@@ -745,7 +779,7 @@ test('directory-valued launcher configuration is refused', () => {
     ];
     for (const lines of configs) {
       fs.writeFileSync(registration.launcherConfigPath(installDir), lines.concat('').join('\r\n'));
-      const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root) });
       assert.equal(result.status, 1, result.stderr);
       assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
     }
@@ -766,7 +800,7 @@ test('drive-relative launcher configuration is refused even when Test-Path resol
     const driveRelativeNode = drive + 'node.exe';
     assert.equal(fs.existsSync(path.resolve(root, driveRelativeNode)), true);
     fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + driveRelativeNode, 'hostScript=' + nativeHost, ''].join('\r\n'));
-    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', cwd: root });
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root), cwd: root });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(JSON.parse(result.stderr).error.code, 'LAUNCHER_NOT_INSTALLED');
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-chrome.json')), false);
@@ -834,7 +868,7 @@ test('a failed Firefox commit restores both manifests', () => {
     fs.writeFileSync(profileManifest, 'old profile');
     const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ACB_TEST_FAIL_PROFILE_COMMIT: '1' })
+      env: tempHomeEnv(root, { ACB_TEST_FAIL_PROFILE_COMMIT: '1' })
     });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(JSON.parse(result.stderr).error.code, 'WRITE_FAILED');
@@ -853,7 +887,7 @@ test('Firefox registrations against one profile do not overlap writes', async ()
   const trace = path.join(root, 'profile-trace.txt');
   const installs = [path.join(root, 'one'), path.join(root, 'two')];
   try {
-    const env = Object.assign({}, process.env, {
+    const env = tempHomeEnv(root, {
       ACB_TEST_PROFILE_TRACE_FILE: trace,
       ACB_TEST_PROFILE_DELAY_MS: '800'
     });
@@ -895,7 +929,7 @@ test('whitespace profile directories are refused before publication', () => {
   const installDir = path.join(root, 'install');
   try {
     makeInstalledLauncher(installDir);
-    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', '   '], { encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', '   '], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Firefox registration needs --profile-dir/);
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-firefox.json')), false);
@@ -952,14 +986,14 @@ test('Firefox --write-manifest writes only the install manifest', () => {
   const profileDir = path.join(root, 'profile');
   try {
     makeInstalledLauncher(installDir);
-    const installOnly = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--write-manifest'], { encoding: 'utf8' });
+    const installOnly = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(installOnly.status, 0, installOnly.stderr);
     assert.equal(JSON.parse(installOnly.stdout).data.manifestPath, path.join(installDir, 'native-host-firefox.json'));
     assert.equal(JSON.parse(installOnly.stdout).data.installManifestPath, undefined);
     assert.equal(fs.existsSync(path.join(installDir, 'native-host-firefox.json')), true);
     assert.equal(fs.existsSync(path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')), false);
 
-    const register = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8' });
+    const register = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'firefox', '--profile-dir', profileDir], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(register.status, 0, register.stderr);
     assert.equal(JSON.parse(register.stdout).data.manifestPath, path.join(profileDir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json'));
     assert.equal(JSON.parse(register.stdout).data.installManifestPath, path.join(installDir, 'native-host-firefox.json'));
@@ -1021,7 +1055,7 @@ test('a directory at the manifest path is refused before any replacement', () =>
   try {
     makeInstalledLauncher(installDir);
     fs.mkdirSync(manifestPath);
-    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [cli, '--install-dir', installDir, '--browser', 'chrome', '--extension-id', 'abcdefghijklmnop', '--write-manifest'], { encoding: 'utf8', env: tempHomeEnv(root) });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(JSON.parse(result.stderr).error.code, 'WRITE_FAILED');
     assert.equal(fs.statSync(manifestPath).isDirectory(), true);
@@ -1040,6 +1074,8 @@ test('multibyte holder output is decoded once across buffers', () => {
 });
 
 test('POSIX browser manifest directories are selectable without changing host OS', () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '..', 'host', 'src', 'registration.js'), 'utf8');
+  assert.match(source, /function nativeMessagingDirectory\(browser, platform = process\.platform, home\)/);
   const home = path.join(os.tmpdir(), 'acb-home-probe');
   assert.equal(registration.nativeMessagingDirectory('chrome', 'linux', home), path.join(home, '.config', 'google-chrome', 'NativeMessagingHosts'));
   assert.equal(registration.nativeMessagingDirectory('chrome', 'darwin', home), path.join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts'));
@@ -1068,5 +1104,55 @@ test('a failed Firefox registry update restores the prior profile manifest', () 
     assert.equal(fs.readFileSync(profileManifest, 'utf8'), oldProfile);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POSIX holder writes manifests without a profile trace configured', () => {
+  if (process.platform === 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acb-no-profile-trace-'));
+  const installDir = path.join(root, 'install');
+  const browserDir = path.join(root, 'browser');
+  try {
+    fs.mkdirSync(installDir, { recursive: true });
+    const hostPath = registration.launcherPath(installDir, 'linux');
+    fs.copyFileSync(registration.launcherTemplatePath('linux'), hostPath);
+    fs.writeFileSync(registration.launcherConfigPath(installDir), ['node=' + process.execPath, 'hostScript=' + nativeHost, ''].join('\r\n'));
+    const cases = [
+      { operation: 'register', browser: 'chrome' },
+      { operation: 'install-manifest', browser: 'firefox' }
+    ];
+    for (const item of cases) {
+      const command = {
+        mode: 'register',
+        operation: item.operation,
+        installDir: installDir,
+        browser: item.browser,
+        extensionId: 'abcdefghijklmnop',
+        hostPath: hostPath,
+        manifest: registration.buildManifest({ browser: item.browser, extensionId: 'abcdefghijklmnop', hostPath: hostPath }),
+        expectedLauncherDigest: registration.launcherDigestFull('linux'),
+        launcherTemplate: registration.launcherTemplatePath('linux'),
+        nodePath: process.execPath,
+        hostScriptPath: nativeHost,
+        browserManifestDir: browserDir,
+        browserManifestName: registration.nativeMessagingManifestName()
+      };
+      const output = runPosixHolder(command, root);
+      assert.equal(output.status, 0, JSON.stringify(output));
+      assert.equal(output.result.ok, true, JSON.stringify(output));
+      const manifestName = item.browser === 'chrome' ? 'native-host-chrome.json' : 'native-host-firefox.json';
+      assert.equal(fs.existsSync(path.join(installDir, manifestName)), true);
+      assert.equal(fs.existsSync(path.join(browserDir, 'com.agent_cookie_bridge.json')), true);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('registration CLI tests did not write manifests under the original HOME', () => {
+  for (const snapshot of originalManifestSnapshot) {
+    const exists = fs.existsSync(snapshot.file);
+    assert.equal(exists, snapshot.exists, snapshot.file);
+    if (exists) assert.equal(fs.readFileSync(snapshot.file, 'utf8'), snapshot.text, snapshot.file);
   }
 });

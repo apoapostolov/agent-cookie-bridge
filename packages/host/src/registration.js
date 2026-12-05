@@ -87,7 +87,11 @@ function powerShellCommand() {
   return executable;
 }
 
-function nativeMessagingDirectory(browser, platform, home) {
+function platform() {
+  return process.platform;
+}
+
+function nativeMessagingDirectory(browser, platform = process.platform, home) {
   const root = home || os.homedir();
   if (isWindows(platform)) return '';
   if (browser === 'chrome') {
@@ -411,6 +415,7 @@ module.exports = {
   runProtectedRegistration,
   pythonCommand,
   powerShellCommand,
+  platform,
   isWindows,
   launcherDigest,
   launcherDigestFull,

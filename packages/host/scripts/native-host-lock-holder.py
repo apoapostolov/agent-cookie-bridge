@@ -206,6 +206,7 @@ def prepare_sidecar(host_path, command):
 
 def run_command(command):
     profile_fd = None
+    profile_trace = os.environ.get('ACB_TEST_PROFILE_TRACE_FILE')
     try:
         host_path = prepare_launcher(command)
         prepare_sidecar(host_path, command)
@@ -240,7 +241,6 @@ def run_command(command):
             profile_fd = acquire_flock(profile_lock_path(profile_dir), args.timeout_ms)
             if profile_fd is None:
                 raise ValueError(('REGISTRATION_LOCKED', 'another Firefox registration is still writing this profile'))
-            profile_trace = os.environ.get('ACB_TEST_PROFILE_TRACE_FILE')
             profile_manifest = os.path.join(profile_dir, 'native-messaging-hosts', 'com.agent_cookie_bridge.json')
             manifest_paths.append(profile_manifest)
             data['installManifestPath'] = install_manifest
