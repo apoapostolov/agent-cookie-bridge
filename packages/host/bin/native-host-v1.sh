@@ -1,7 +1,17 @@
 #!/bin/sh
 set -eu
 
-sidecar="native-host-launch.cfg"
+launcher=$0
+while [ -L "$launcher" ]; do
+  target=$(readlink "$launcher" 2>/dev/null || true)
+  [ -n "$target" ] || break
+  case "$target" in
+    /*) launcher=$target ;;
+    *) launcher=$(dirname -- "$launcher")/$target ;;
+  esac
+done
+launcher_dir=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd -P)
+sidecar="$launcher_dir/native-host-launch.cfg"
 node=""
 host_script=""
 

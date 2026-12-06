@@ -94,10 +94,17 @@ function Commit-StagedFile {
     [string]$StagedPath
   )
   if (Test-Path -LiteralPath $Path) {
-    [System.IO.File]::Replace($StagedPath, $Path, $Path + '.backup-' + [Guid]::NewGuid().ToString('N'))
-  } else {
-    [System.IO.File]::Move($StagedPath, $Path)
+    $backup = $Path + '.backup-' + [Guid]::NewGuid().ToString('N')
+    try {
+      [System.IO.File]::Replace($StagedPath, $Path, $backup)
+    } catch {
+      if (Test-Path -LiteralPath $backup) { [System.IO.File]::Move($backup, $Path) }
+      throw
+    }
+    return $backup
   }
+  [System.IO.File]::Move($StagedPath, $Path)
+  return $null
 }
 
 function Remove-StagedFile {
@@ -115,7 +122,8 @@ function Write-FileAtomic {
   if (Test-Path -LiteralPath $Path -PathType Container) { throw ('target path is a directory: ' + $Path) }
   $staged = New-StagedFile -Path $Path -Text $Text
   try {
-    Commit-StagedFile -Path $Path -StagedPath $staged
+    $backup = Commit-StagedFile -Path $Path -StagedPath $staged
+    if ($backup) { Remove-StagedFile -Path $backup }
   } finally {
     Remove-StagedFile -Path $staged
   }
@@ -187,7 +195,8 @@ try {
     if ($hadSidecar) { $previousSidecar = [System.IO.File]::ReadAllText($sidecarPath) }
     $configCommitted = $false
     $stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText
-    Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+    $configBackup = Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+    if ($configBackup) { Remove-StagedFile -Path $configBackup }
     $configCommitted = $true
 
     $hadManifest = Test-Path -LiteralPath $manifestPath

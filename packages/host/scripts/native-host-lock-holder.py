@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
-import tempfile
 import time
 import uuid
 
@@ -98,6 +99,13 @@ def discard(path):
         os.unlink(path)
 
 
+def read_text_or_none(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path, 'r', encoding='utf-8', newline='') as handle:
+        return handle.read()
+
+
 def trace(event):
     trace_file = os.environ.get('ACB_TEST_TRACE_FILE')
     if trace_file:
@@ -111,34 +119,149 @@ def write_profile_trace(event, trace_file):
             handle.write('%s %d %d\n' % (event, os.getpid(), time.time_ns()))
 
 
-def write_manifest_pair(paths, text):
-    stages = [stage_text(path, text) for path in paths]
-    backups = [None] * len(paths)
-    committed = []
+def private_state_dir():
+    configured = os.environ.get('ACB_TEST_PRIVATE_STATE_DIR')
+    if configured:
+        directory = configured
+    else:
+        root = os.environ.get('XDG_STATE_HOME')
+        if not root or not os.path.isabs(root):
+            root = os.path.join(os.path.expanduser('~'), '.local', 'state')
+        directory = os.path.join(root, 'agent-cookie-bridge')
+    if os.path.islink(directory):
+        raise ValueError(('REGISTRATION_LOCKED', 'private state directory is a symlink: ' + directory))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    info = os.stat(directory)
+    if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(('REGISTRATION_LOCKED', 'private state directory is not owned by the current user: ' + directory))
+    return directory
+
+
+def identity_digest(identity):
+    return hashlib.sha256((str(os.getuid()) + '|' + identity).encode('utf-8')).hexdigest()[:16]
+
+
+def browser_identity(command):
+    directory = str(command.get('browserManifestDir', ''))
+    name = str(command.get('browserManifestName', 'com.agent_cookie_bridge.json'))
+    if directory:
+        return 'manifest|' + os.path.abspath(os.path.join(directory, name))
+    return 'browser|' + str(command.get('browser', ''))
+
+
+def transaction_path(command):
+    locks = os.path.join(private_state_dir(), 'locks')
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    return os.path.join(locks, 'tx-' + identity_digest(browser_identity(command)) + '.json')
+
+
+def shared_lock_path(command):
+    locks = os.path.join(private_state_dir(), 'locks')
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    return os.path.join(locks, 'shared-' + identity_digest(browser_identity(command)) + '.lock')
+
+
+def profile_lock_path(profile_dir):
+    locks = os.path.join(private_state_dir(), 'locks')
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    identity = 'profile|' + os.path.realpath(profile_dir)
+    return os.path.join(locks, 'profile-' + identity_digest(identity) + '.lock')
+
+
+def recover_transaction(path):
+    if not os.path.isfile(path):
+        return
     try:
-        between = int(os.environ.get('ACB_TEST_DELAY_BEFORE_COMMITS_MS', '0') or 0)
-        if between > 0:
+        with open(path, 'r', encoding='utf-8') as handle:
+            record = json.load(handle)
+    except Exception as error:
+        raise ValueError(('WRITE_FAILED', 'unreadable registration transaction: ' + str(error)))
+    entries = record.get('entries', [])
+    originals = record.get('originals', [])
+    if len(entries) != len(originals):
+        raise ValueError(('WRITE_FAILED', 'incomplete registration transaction: ' + path))
+    if not entries:
+        discard(path)
+        return
+    if all(read_text_or_none(entry['path']) == entry['text'] for entry in entries):
+        discard(path)
+        return
+    for index in reversed(range(len(entries))):
+        original = originals[index]
+        target = entries[index]['path']
+        if original is None:
+            discard(target)
+        else:
+            write_text_atomic(target, original)
+    for stage in record.get('stages', []):
+        discard(stage)
+    for backup in record.get('backups', []):
+        discard(backup)
+    discard(path)
+
+
+def sleep_from_env(name, pid_env=''):
+    delay = int(os.environ.get(name, '0') or 0)
+    if delay > 0:
+        pid_file = os.environ.get(pid_env) if pid_env else ''
+        if pid_file:
+            write_pid_marker(pid_file, os.getpid())
+        time.sleep(delay / 1000.0)
+
+
+def write_manifest_pair(paths, text, sidecar=None, transaction=None, failure_path=''):
+    entries = []
+    if sidecar:
+        entries.append({'path': sidecar['path'], 'text': sidecar['text']})
+    entries.extend({'path': path, 'text': text} for path in paths)
+    stages = []
+    backups = [None] * len(entries)
+    originals = []
+    committed = []
+    failing_stage = os.environ.get('ACB_TEST_FAIL_STAGE_BASENAME', '')
+    before = int(os.environ.get('ACB_TEST_DELAY_BEFORE_COMMITS_MS', '0') or 0)
+    trace('start')
+    try:
+        if before > 0:
             pid_file = os.environ.get('ACB_TEST_PID_FILE_BEFORE_COMMITS')
             if pid_file:
                 write_pid_marker(pid_file, os.getpid())
-            time.sleep(between / 1000.0)
-
-        trace('start')
-        for index, path in enumerate(paths):
-            backups[index] = commit_stage(stages[index], path)
-            committed.append(path)
-            if index == 0 and os.environ.get('ACB_TEST_FAIL_PROFILE_COMMIT') == '1':
+            time.sleep(before / 1000.0)
+        for entry in entries:
+            if failing_stage and os.path.basename(entry['path']) == failing_stage:
+                raise ValueError(('WRITE_FAILED', 'staging failed for ' + entry['path']))
+            stages.append(stage_text(entry['path'], entry['text']))
+            originals.append(read_text_or_none(entry['path']))
+        if transaction:
+            record = {
+                'entries': entries,
+                'originals': originals,
+                'stages': stages,
+                'backups': backups
+            }
+            write_text_atomic(transaction, json.dumps(record, separators=(',', ':')))
+        sleep_from_env('ACB_TEST_PROFILE_DELAY_MS')
+        for index, entry in enumerate(entries):
+            backups[index] = commit_stage(stages[index], entry['path'])
+            committed.append(index)
+            first_manifest = 1 if sidecar else 0
+            if index == first_manifest and len(entries) > index + 1 and os.environ.get('ACB_TEST_DELAY_BETWEEN_COMMITS_MS', '0') != '0':
+                pid_file = os.environ.get('ACB_TEST_PID_FILE_BETWEEN_COMMITS')
+                if pid_file:
+                    write_pid_marker(pid_file, os.getpid())
+                sleep_from_env('ACB_TEST_DELAY_BETWEEN_COMMITS_MS')
+            if failure_path and entry['path'] == failure_path and os.environ.get('ACB_TEST_FAIL_PROFILE_COMMIT') == '1':
                 raise ValueError(('WRITE_FAILED', 'profile manifest commit failed'))
-        delay = int(os.environ.get('ACB_TEST_WRITE_DELAY_MS', '0') or 0)
-        if delay > 0:
-            time.sleep(delay / 1000.0)
+        sleep_from_env('ACB_TEST_WRITE_DELAY_MS')
         trace('end')
     except Exception:
-        for index in reversed(range(len(committed))):
-            path = committed[index]
-            discard(path)
-            if backups[index]:
-                os.replace(backups[index], path)
+        for index in reversed(committed):
+            entry = entries[index]
+            original = originals[index]
+            if original is None:
+                discard(entry['path'])
+            else:
+                write_text_atomic(entry['path'], original)
         if committed:
             write_profile_trace('rollback', os.environ.get('ACB_TEST_PROFILE_TRACE_FILE'))
         raise
@@ -147,30 +270,45 @@ def write_manifest_pair(paths, text):
             discard(stage)
         for backup in backups:
             discard(backup)
+        if transaction:
+            discard(transaction)
+
+
+def expected_lock_uid():
+    override = os.environ.get('ACB_TEST_EXPECTED_LOCK_UID')
+    return int(override) if override else os.getuid()
 
 
 def acquire_flock(path, timeout_ms):
     directory = os.path.dirname(path)
     if directory and not os.path.isdir(directory):
-        os.makedirs(directory, exist_ok=True)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
     deadline = time.monotonic() + timeout_ms / 1000.0
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                os.close(fd)
-                return None
-            time.sleep(0.05)
-
-
-def profile_lock_path(profile_dir):
-    absolute = os.path.realpath(profile_dir)
-    identity = str(os.getuid()) + '|' + absolute
-    digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
-    return os.path.join(tempfile.gettempdir(), 'agent-cookie-bridge-profile-' + digest + '.lock')
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as error:
+        if error.errno == errno.ELOOP or os.path.islink(path):
+            raise ValueError(('REGISTRATION_LOCKED', 'lock path is a symlink: ' + path))
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_lock_uid():
+            raise ValueError(('REGISTRATION_LOCKED', 'lock file is not a private regular file: ' + path))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def prepare_launcher(command):
@@ -196,36 +334,32 @@ def prepare_sidecar(host_path, command):
     sidecar = os.path.join(os.path.dirname(host_path), 'native-host-launch.cfg')
     node_path = command.get('nodePath', '')
     host_script = command.get('hostScriptPath', '')
-    if not os.path.exists(sidecar) and (node_path or host_script):
-        if not node_path or not os.path.isfile(node_path):
+    desired = None
+    if node_path and host_script:
+        if not os.path.isabs(node_path) or not os.path.isfile(node_path):
             raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Node is not an existing file: ' + node_path))
-        if not host_script or not os.path.isfile(host_script):
+        if not os.path.isabs(host_script) or not os.path.isfile(host_script):
             raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Host script is not an existing file: ' + host_script))
-        write_text_atomic(sidecar, 'node=' + node_path + '\nhostScript=' + host_script + '\n')
+        desired = 'node=' + node_path + '\nhostScript=' + host_script + '\n'
     if not os.path.isfile(sidecar):
-        raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Launcher config is not published: ' + sidecar))
-    values = read_sidecar(sidecar)
-    for key in ('node', 'hostScript'):
-        value = values.get(key, '')
-        if not os.path.isabs(value) or not os.path.isfile(value):
-            raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Configured ' + key + ' is not an existing absolute file: ' + value))
-    return sidecar
+        if desired is None:
+            raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Launcher config is not published: ' + sidecar))
+        return {'path': sidecar, 'text': desired}
+    if desired is None:
+        values = read_sidecar(sidecar)
+        for key in ('node', 'hostScript'):
+            value = values.get(key, '')
+            if not os.path.isabs(value) or not os.path.isfile(value):
+                raise ValueError(('LAUNCHER_NOT_INSTALLED', 'Configured ' + key + ' is not an existing absolute file: ' + value))
+        return None
+    return {'path': sidecar, 'text': desired}
 
 
 def run_command(command):
+    shared_fd = None
     profile_fd = None
     profile_trace = os.environ.get('ACB_TEST_PROFILE_TRACE_FILE')
     try:
-        host_path = prepare_launcher(command)
-        prepare_sidecar(host_path, command)
-
-        delay = int(os.environ.get('ACB_TEST_DELAY_MS', '0') or 0)
-        if delay > 0:
-            pid_file = os.environ.get('ACB_TEST_PID_FILE')
-            if pid_file:
-                write_pid_marker(pid_file, os.getpid())
-            time.sleep(delay / 1000.0)
-
         operation = command.get('operation', '')
         if operation not in ('install-manifest', 'register'):
             raise ValueError(('LOCK_HOLDER_FAILED', 'unsupported registration operation: ' + operation))
@@ -234,11 +368,19 @@ def run_command(command):
         manifest_name = 'native-host-chrome.json' if browser == 'chrome' else 'native-host-firefox.json'
         install_manifest = os.path.join(install_dir, manifest_name)
         manifest_text = json.dumps(command.get('manifest', {}), indent=2) + '\n'
-
-        browser_dir = str(command.get('browserManifestDir', ''))
-        browser_manifest = os.path.join(browser_dir, str(command.get('browserManifestName', 'com.agent_cookie_bridge.json'))) if browser_dir else ''
         manifest_paths = [install_manifest]
         data = {'manifestPath': install_manifest}
+        profile_manifest = ''
+        profile_dir = ''
+        browser_dir = str(command.get('browserManifestDir', ''))
+        browser_manifest = ''
+        if browser_dir:
+            browser_manifest = os.path.abspath(os.path.join(browser_dir, str(command.get('browserManifestName', 'com.agent_cookie_bridge.json'))))
+
+        shared_fd = acquire_flock(shared_lock_path(command), args.timeout_ms)
+        if shared_fd is None:
+            raise ValueError(('REGISTRATION_LOCKED', 'another registration is still writing this browser'))
+
         if operation == 'register' and browser == 'firefox':
             profile_dir = str(command.get('profileDir', ''))
             if not profile_dir.strip():
@@ -253,18 +395,22 @@ def run_command(command):
             manifest_paths.append(profile_manifest)
             data['installManifestPath'] = install_manifest
             data['manifestPath'] = profile_manifest
-        if browser_manifest:
+        if operation == 'register' and browser_manifest:
             manifest_paths.append(browser_manifest)
             data['browserManifestPath'] = browser_manifest
-        if profile_trace and operation == 'register' and browser == 'firefox':
-            write_profile_trace('start', profile_trace)
-            profile_delay = int(os.environ.get('ACB_TEST_PROFILE_DELAY_MS', '0') or 0)
-            if profile_delay > 0:
-                time.sleep(profile_delay / 1000.0)
+
+        transaction = transaction_path(command)
+        recover_transaction(transaction)
+        host_path = prepare_launcher(command)
+        sidecar = prepare_sidecar(host_path, command)
+
+        sleep_from_env('ACB_TEST_DELAY_MS', 'ACB_TEST_PID_FILE')
         try:
-            write_manifest_pair(manifest_paths, manifest_text)
+            if profile_trace and profile_manifest:
+                write_profile_trace('start', profile_trace)
+            write_manifest_pair(manifest_paths, manifest_text, sidecar=sidecar, transaction=transaction, failure_path=profile_manifest)
         finally:
-            if profile_trace and operation == 'register' and browser == 'firefox':
+            if profile_trace and profile_manifest:
                 write_profile_trace('end', profile_trace)
         return {'ok': True, 'data': data}
     except ValueError as error:
@@ -275,6 +421,8 @@ def run_command(command):
     finally:
         if profile_fd is not None:
             os.close(profile_fd)
+        if shared_fd is not None:
+            os.close(shared_fd)
 
 
 os.makedirs(os.path.dirname(args.path), exist_ok=True)
