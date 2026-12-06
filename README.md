@@ -49,6 +49,19 @@ node packages/host/bin/bridge.js init --allowlist example.test
 node packages/host/bin/bridge.js serve
 ```
 
+On macOS and Linux, native host registration and the test suite need Python 3. The CLI uses `python3` by default and honors `PYTHON` when that variable names a different command.
+
+On macOS and Linux, register the native host with the Node CLI. The CLI publishes a POSIX launcher in the install directory and writes the native messaging manifest for the selected browser. Pass an absolute install directory, and pass an absolute profile directory for Firefox.
+
+Set `EXTENSION_ID` to the ID shown in Chrome, then run this command.
+
+```bash
+node packages/host/bin/register-native-host.js --browser chrome --extension-id "$EXTENSION_ID" --write-manifest --install-dir "$HOME/.local/share/AgentCookieBridge"
+node packages/host/bin/register-native-host.js --browser firefox --profile-dir "/Users/<name>/Library/Application Support/Firefox/Profiles/<profile>" --install-dir "$HOME/.local/share/AgentCookieBridge"
+```
+
+The Firefox command shows the macOS profile path. Use the active Linux profile path on Linux.
+
 `init` writes `~/.agent-cookie-bridge/config.json` and prints the token and port. Keep the token private. `serve` listens on `127.0.0.1` only and stays in the foreground.
 
 ### Chrome

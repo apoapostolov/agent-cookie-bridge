@@ -9,6 +9,23 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Resolve-AbsolutePath {
+  param(
+    [string]$Path
+  )
+  if ([string]::IsNullOrWhiteSpace($Path)) { throw 'A filesystem path is required' }
+  $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+  return [System.IO.Path]::GetFullPath($providerPath)
+}
+
+function Get-NodePath {
+  return Resolve-AbsolutePath -Path (Get-Command node -ErrorAction Stop).Source
+}
+
+function Get-HostScriptPath {
+  return Resolve-AbsolutePath -Path (Join-Path $projectDir 'packages\host\bin\native-host.js')
+}
+
 function Get-LauncherHash {
   param(
     [string]$Path
@@ -25,12 +42,10 @@ function Get-LauncherHash {
 }
 
 $name = 'com.agent_cookie_bridge'
-$projectDir = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-$nodePath = (Get-Command node).Source
-$hostScript = Join-Path $projectDir 'packages\host\bin\native-host.js'
-$installDir = Join-Path $env:LOCALAPPDATA 'AgentCookieBridge'
-$launcherSource = Join-Path $PSScriptRoot 'native-host-launch.rs'
-$launcherTemplate = Join-Path $projectDir 'packages\host\bin\native-host-v1.exe'
+$projectDir = Resolve-AbsolutePath -Path (Join-Path $PSScriptRoot '..\..\..')
+$installDir = Resolve-AbsolutePath -Path (Join-Path $env:LOCALAPPDATA 'AgentCookieBridge')
+$launcherSource = Resolve-AbsolutePath -Path (Join-Path $PSScriptRoot 'native-host-launch.rs')
+$launcherTemplate = Resolve-AbsolutePath -Path (Join-Path $projectDir 'packages\host\bin\native-host-v1.exe')
 $launcherHash = (Get-LauncherHash -Path $launcherTemplate)
 $launcherName = 'native-host-v1-' + $launcherHash + '.exe'
 $exePath = Join-Path $installDir $launcherName
@@ -48,30 +63,69 @@ $manifest = @{
   type = 'stdio'
 }
 
+$resolvedProfileDir = $null
 if ($Browser -eq 'chrome') {
   if (-not $ExtensionId) { throw 'Chrome registration needs -ExtensionId' }
   $manifest.allowed_origins = @('chrome-extension://' + $ExtensionId + '/')
 } else {
   if (-not $ProfileDir) { throw 'Firefox registration needs -ProfileDir' }
+  $resolvedProfileDir = Resolve-AbsolutePath -Path $ProfileDir
   $manifest.allowed_extensions = @('bridge@agent-cookie-bridge.local')
 }
 $manifestText = $manifest | ConvertTo-Json -Depth 4
+
+function New-StagedFile {
+  param(
+    [string]$Path,
+    [string]$Text
+  )
+  $directory = Split-Path -Parent $Path
+  if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+  }
+  $temp = Join-Path $directory ('.' + [System.IO.Path]::GetFileName($Path) + '.tmp-' + [Guid]::NewGuid().ToString('N'))
+  [System.IO.File]::WriteAllText($temp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+  return $temp
+}
+
+function Commit-StagedFile {
+  param(
+    [string]$Path,
+    [string]$StagedPath
+  )
+  if (Test-Path -LiteralPath $Path) {
+    $backup = $Path + '.backup-' + [Guid]::NewGuid().ToString('N')
+    try {
+      [System.IO.File]::Replace($StagedPath, $Path, $backup)
+    } catch {
+      if (Test-Path -LiteralPath $backup) { [System.IO.File]::Move($backup, $Path) }
+      throw
+    }
+    return $backup
+  }
+  [System.IO.File]::Move($StagedPath, $Path)
+  return $null
+}
+
+function Remove-StagedFile {
+  param(
+    [string]$Path
+  )
+  if ($Path -and (Test-Path -LiteralPath $Path)) { Remove-Item -LiteralPath $Path -Force }
+}
 
 function Write-FileAtomic {
   param(
     [string]$Path,
     [string]$Text
   )
-  $temp = $Path + '.tmp-' + [Guid]::NewGuid().ToString('N')
+  if (Test-Path -LiteralPath $Path -PathType Container) { throw ('target path is a directory: ' + $Path) }
+  $staged = New-StagedFile -Path $Path -Text $Text
   try {
-    [System.IO.File]::WriteAllText($temp, $Text, (New-Object System.Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $Path) {
-      [System.IO.File]::Replace($temp, $Path, $null)
-    } else {
-      [System.IO.File]::Move($temp, $Path)
-    }
+    $backup = Commit-StagedFile -Path $Path -StagedPath $staged
+    if ($backup) { Remove-StagedFile -Path $backup }
   } finally {
-    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    Remove-StagedFile -Path $staged
   }
 }
 
@@ -93,6 +147,8 @@ function Publish-Launcher {
 }
 
 if ($DryRun) {
+  $nodePath = Get-NodePath
+  $hostScript = Get-HostScriptPath
   Write-Output ('native host exe: ' + $exePath)
   Write-Output ('launcher source: ' + $launcherSource)
   Write-Output ('launcher binary: ' + $launcherTemplate)
@@ -103,40 +159,102 @@ if ($DryRun) {
   Write-Output ('firefox registry: ' + $firefoxKey)
   Write-Output ('node: ' + $nodePath)
   Write-Output ('host script: ' + $hostScript)
+  if ($resolvedProfileDir) { Write-Output ('profile dir: ' + $resolvedProfileDir) }
   Write-Output $manifestText
   exit 0
 }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Local\AgentCookieBridge-NativeHost-Registration')
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutexName = 'Global\AgentCookieBridge-NativeHost-Registration-' + $userSid
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
 $acquired = $false
 try {
-  if (-not $mutex.WaitOne(10000)) { throw 'another native host registration is still running' }
-  $acquired = $true
-
-  New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-  if (Test-Path -LiteralPath $exePath) {
-    $installedHash = Get-LauncherHash -Path $exePath
-    if ($installedHash -ne $launcherHash) { throw ('installed launcher hash mismatch: ' + $exePath) }
-  } else {
-    Publish-Launcher -Source $launcherTemplate -Destination $exePath
+  try {
+    $waitResult = $mutex.WaitOne(10000)
+    if (-not $waitResult) { throw 'another native host registration is still running' }
+    $acquired = $true
+  } catch [System.Threading.AbandonedMutexException] {
+    $acquired = $true
   }
 
+  $nodePath = Get-NodePath
+  $hostScript = Get-HostScriptPath
   $configText = 'node=' + $nodePath + [Environment]::NewLine + 'hostScript=' + $hostScript + [Environment]::NewLine
-  Write-FileAtomic -Path $sidecarPath -Text $configText
-  Write-FileAtomic -Path $manifestPath -Text $manifestText
+  $stagedConfig = $null
+  try {
+    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    if (Test-Path -LiteralPath $exePath) {
+      $installedHash = Get-LauncherHash -Path $exePath
+      if ($installedHash -ne $launcherHash) { throw ('installed launcher hash mismatch: ' + $exePath) }
+    } else {
+      Publish-Launcher -Source $launcherTemplate -Destination $exePath
+    }
 
-  if ($Browser -eq 'chrome') {
-    New-Item -Path $chromeKey -Force | Out-Null
-    Set-ItemProperty -Path $chromeKey -Name '(Default)' -Value $manifestPath
-    Write-Output ('registered Chrome native host: ' + $chromeKey)
-  } else {
-    New-Item -Path $firefoxKey -Force | Out-Null
-    Set-ItemProperty -Path $firefoxKey -Name '(Default)' -Value $manifestPath
-    Write-Output ('registered Firefox registry key: ' + $firefoxKey)
-    $targetDir = Join-Path $ProfileDir 'native-messaging-hosts'
-    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-    Write-FileAtomic -Path (Join-Path $targetDir ($name + '.json')) -Text $manifestText
-    Write-Output ('registered Firefox native host: ' + (Join-Path $targetDir ($name + '.json')))
+    $hadSidecar = Test-Path -LiteralPath $sidecarPath -PathType Leaf
+    $previousSidecar = $null
+    if ($hadSidecar) { $previousSidecar = [System.IO.File]::ReadAllText($sidecarPath) }
+    $configCommitted = $false
+    $stagedConfig = New-StagedFile -Path $sidecarPath -Text $configText
+    $configBackup = Commit-StagedFile -Path $sidecarPath -StagedPath $stagedConfig
+    if ($configBackup) { Remove-StagedFile -Path $configBackup }
+    $configCommitted = $true
+
+    $hadManifest = Test-Path -LiteralPath $manifestPath
+    $previousManifest = $null
+    if ($hadManifest) { $previousManifest = [System.IO.File]::ReadAllText($manifestPath) }
+    $profileManifestPath = $null
+    $hadProfileManifest = $false
+    $previousProfileManifest = $null
+    if ($Browser -eq 'firefox') {
+      $profileManifestPath = Join-Path (Join-Path $resolvedProfileDir 'native-messaging-hosts') ($name + '.json')
+      $hadProfileManifest = Test-Path -LiteralPath $profileManifestPath -PathType Leaf
+      if ($hadProfileManifest) { $previousProfileManifest = [System.IO.File]::ReadAllText($profileManifestPath) }
+    }
+    try {
+      Write-FileAtomic -Path $manifestPath -Text $manifestText
+      if ($Browser -eq 'firefox') {
+        $targetDir = Join-Path $resolvedProfileDir 'native-messaging-hosts'
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        Write-FileAtomic -Path (Join-Path $targetDir ($name + '.json')) -Text $manifestText
+        Write-Output ('registered Firefox native host: ' + (Join-Path $targetDir ($name + '.json')))
+      }
+      if ($Browser -eq 'chrome') {
+        New-Item -Path $chromeKey -Force | Out-Null
+        Set-ItemProperty -Path $chromeKey -Name '(Default)' -Value $manifestPath
+        Write-Output ('registered Chrome native host: ' + $chromeKey)
+      } else {
+        New-Item -Path $firefoxKey -Force | Out-Null
+        Set-ItemProperty -Path $firefoxKey -Name '(Default)' -Value $manifestPath
+        Write-Output ('registered Firefox registry key: ' + $firefoxKey)
+      }
+    } catch {
+      if ($hadManifest) {
+        Write-FileAtomic -Path $manifestPath -Text $previousManifest
+      } elseif (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        Remove-Item -LiteralPath $manifestPath -Force
+      }
+      if ($profileManifestPath) {
+        if ($hadProfileManifest) {
+          Write-FileAtomic -Path $profileManifestPath -Text $previousProfileManifest
+        } elseif (Test-Path -LiteralPath $profileManifestPath -PathType Leaf) {
+          Remove-Item -LiteralPath $profileManifestPath -Force
+        }
+      }
+      throw
+    }
+
+    Write-Output ('registered launcher config: ' + $sidecarPath)
+  } catch {
+    if ($configCommitted) {
+      if ($hadSidecar) {
+        Write-FileAtomic -Path $sidecarPath -Text $previousSidecar
+      } elseif (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
+        Remove-Item -LiteralPath $sidecarPath -Force
+      }
+    }
+    throw
+  } finally {
+    Remove-StagedFile -Path $stagedConfig
   }
 } finally {
   if ($acquired) { $mutex.ReleaseMutex() }

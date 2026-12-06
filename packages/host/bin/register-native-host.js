@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const registration = require('../src/registration');
@@ -21,36 +20,58 @@ function parseArgs(argv) {
   return flags;
 }
 
-const flags = parseArgs(process.argv);
-const browser = flags.browser;
-const installDir = flags['install-dir'] || path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
-const hostPath = flags['host-path'] || registration.launcherPath(installDir);
-const manifest = registration.buildManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath });
-const manifestName = registration.manifestFileName(browser);
-const manifestPath = path.join(installDir, manifestName);
+async function main() {
+  const flags = parseArgs(process.argv);
+  const browser = flags.browser;
+  const installDir = flags['install-dir'] || path.join(os.homedir(), 'AppData', 'Local', 'AgentCookieBridge');
+  const hostPath = flags['host-path'] || registration.launcherPath(installDir);
+  const manifest = registration.buildManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath });
+  const manifestName = registration.manifestFileName(browser);
+  const manifestPath = path.join(installDir, manifestName);
 
-if (flags['dry-run'] === true) {
-  console.log(JSON.stringify({
-    ok: true,
-    manifestFileName: manifestName,
-    manifestPath: manifestPath,
-    manifest: manifest,
-    registryKey: registration.registryKey(browser),
-    registryKeys: {
-      chrome: registration.registryKey('chrome'),
-      firefox: registration.registryKey('firefox')
+  if (flags['dry-run'] === true) {
+    console.log(JSON.stringify({
+      ok: true,
+      manifestFileName: manifestName,
+      manifestPath: manifestPath,
+      manifest: manifest,
+      registryKey: registration.registryKey(browser),
+      registryKeys: {
+        chrome: registration.registryKey('chrome'),
+        firefox: registration.registryKey('firefox')
+      }
+    }, null, 2));
+    return;
+  }
+
+  if (flags['write-manifest'] === true || browser === 'firefox') {
+    const operation = flags['write-manifest'] === true ? 'install-manifest' : 'register';
+    let profileDir = '';
+    if (operation === 'register' && browser === 'firefox') {
+      if (typeof flags['profile-dir'] !== 'string' || !flags['profile-dir'].trim()) throw new Error('Firefox registration needs --profile-dir');
+      profileDir = flags['profile-dir'];
+      if (!path.isAbsolute(profileDir)) throw new Error('Firefox profile directory must be absolute: ' + profileDir);
     }
-  }, null, 2));
-} else if (flags['write-manifest'] === true) {
-  const written = registration.writeManifest({ browser: browser, extensionId: flags['extension-id'], hostPath: hostPath, installDir: installDir });
-  console.log(JSON.stringify({ ok: true, data: { manifestPath: written.path } }, null, 2));
-} else if (browser === 'firefox') {
-  if (!flags['profile-dir']) throw new Error('Firefox registration needs --profile-dir');
-  const targetDir = path.join(flags['profile-dir'], 'native-messaging-hosts');
-  fs.mkdirSync(targetDir, { recursive: true });
-  fs.writeFileSync(path.join(targetDir, manifest.name + '.json'), JSON.stringify(manifest, null, 2) + '\n');
-  console.log(JSON.stringify({ ok: true, data: { manifestPath: path.join(targetDir, manifest.name + '.json'), installManifestPath: manifestPath } }, null, 2));
-} else {
+    const result = await registration.runProtectedRegistration({
+      mode: 'register',
+      operation: operation,
+      installDir: installDir,
+      browser: browser,
+      extensionId: flags['extension-id'],
+      hostPath: hostPath,
+      profileDir: profileDir,
+      manifest: manifest,
+      expectedLauncherDigest: registration.launcherDigestFull(),
+      launcherTemplate: registration.launcherTemplatePath(),
+      nodePath: process.execPath,
+      hostScriptPath: path.join(__dirname, 'native-host.js'),
+      browserManifestDir: operation === 'register' && !registration.isWindows() ? registration.nativeMessagingDirectory(browser, registration.platform()) : '',
+      browserManifestName: registration.nativeMessagingManifestName()
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
   console.log(JSON.stringify({
     ok: false,
     error: {
@@ -67,3 +88,14 @@ if (flags['dry-run'] === true) {
     }
   }, null, 2));
 }
+
+main().catch((error) => {
+  console.error(JSON.stringify({
+    ok: false,
+    error: {
+      code: error.code || 'REGISTRATION_FAILED',
+      message: error.message
+    }
+  }, null, 2));
+  process.exitCode = 1;
+});
